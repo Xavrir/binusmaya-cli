@@ -1,9 +1,20 @@
+import base64
+import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
+from pathlib import Path
 
 import httpx
 
 from .session import AuthError, Session, refresh
+
+FORUM = "https://apim-bm7-prod-web.azure-api.net/func-bm7-forum-prod"
+BLOCK_SIZE = 4 * 1024 * 1024  # same block size as the web uploader
+
+
+class ApiError(RuntimeError):
+    pass
 
 SCHEDULE = "https://func-bm7-schedule-prod.azurewebsites.net/api"
 COURSE = "https://apim-bm7-prod-web.azure-api.net/func-bm7-course-prod"
@@ -17,16 +28,32 @@ class Api:
         self.s = session
         self.http = httpx.Client(timeout=30)
 
-    def _call(self, method: str, url: str, **kw):
-        for attempt in range(2):
-            r = self.http.request(method, url, headers=self.s.headers(), **kw)
-            if r.status_code == 401 and attempt == 0:
+    def _call(self, method: str, url: str, headers: dict | None = None, **kw):
+        refreshed = False
+        for attempt in range(4):
+            h = self.s.headers()
+            if "files" in kw:
+                h.pop("Content-Type", None)
+            h.update(headers or {})
+            r = self.http.request(method, url, headers=h, **kw)
+            if r.status_code == 401 and not refreshed:
                 self.s = refresh(self.s)
+                refreshed = True
                 continue
             if r.status_code == 401:
                 raise AuthError("BinusMaya rejected the session. Sign in again in Zen.")
-            r.raise_for_status()
-            return r.json()
+            # The forum's Cosmos DB throttles with a 400 that wraps a 429 and says no changes were made.
+            if (r.status_code == 429 or "TooManyRequests" in r.text[:300]) and attempt < 3:
+                time.sleep(2 * (attempt + 1))
+                continue
+            if r.status_code >= 400:
+                raise ApiError(f"{r.status_code} {r.text[:300].strip()}")
+            if not r.content:
+                return None
+            try:
+                return r.json()
+            except ValueError:
+                return r.text
 
     @staticmethod
     def _d(d: date) -> str:
@@ -128,3 +155,139 @@ class Api:
     def announcement(self, ann_id: str) -> dict:
         # NoRead returns the detail without marking it as read.
         return self._call("GET", f"{NOTIFICATION}/Announcements/NoRead/{ann_id}") or {}
+
+    # Assessments (read)
+
+    def open_assessment(self, class_id: str, csc_id: str) -> dict:
+        return self._call("GET", f"{ASSESSMENT}/Assessment/ClassId/{class_id}/ClassSessionContent/{csc_id}/Opening/Platform/Web") or {}
+
+    def assessment_questions(self, class_id: str, assessment_id: str, version_id: str) -> dict:
+        return self._call("GET", f"{ASSESSMENT}/ClassId/{class_id}/Assessment/{assessment_id}/Question/Answer/Review/{version_id}") or {}
+
+    def assessment_feedback(self, class_id: str, assessment_id: str, personalized_id: str) -> list[dict]:
+        return self._call("GET", f"{ASSESSMENT}/ClassId/{class_id}/Assessment/{assessment_id}/Feedback/Personalized/{personalized_id}") or []
+
+    def class_assessments(self, class_id: str) -> list[dict]:
+        sessions = self.class_detail(class_id).get("sessions") or []
+        res = self._map(lambda s: (s, self.session_resources(s["id"])), sessions)
+        out = []
+        for s, r in res:
+            for x in r.get("resources") or []:
+                if x.get("isAssessment") or (x.get("resourceType") or "").lower() == "assessment":
+                    out.append({"classId": class_id, "cscId": x["id"], "name": x.get("name"),
+                                "sessionNumber": s.get("classSessionNumber"), "sessionId": s["id"]})
+        return out
+
+    # Assessments (write)
+
+    def start_attempt(self, assessment_id: str, personalized_id: str):
+        return self._call("POST", f"{ASSESSMENT}/Assessment/{assessment_id}/Personalized/{personalized_id}/StartAttempt/V20241023", json={})
+
+    def start_answer(self, class_id: str, assessment_id: str, version_id: str, question_id: str):
+        return self._call("POST", f"{ASSESSMENT}/Class/{class_id}/Assessment/{assessment_id}/StartAnswer",
+                          json={"versionId": version_id, "questionId": question_id})
+
+    def upload_answer_file(self, path: Path, *, class_id, assessment_id, question_id, version_id, answer_id, progress=None) -> dict:
+        ext = path.suffix.lstrip(".")
+        init = self._call("POST", f"{ASSESSMENT}/Assessment/InitAnswerUpload", json={
+            "assessmentId": assessment_id, "questionId": question_id, "fileName": path.name, "type": ext,
+            "size": path.stat().st_size / 1e3, "assessmentPersonalizedVersionId": version_id, "classId": class_id,
+        })
+        finish = {"resourceId": init["resourceId"], "contentAddress": init["contentAddress"], "versionId": version_id,
+                  "answerId": answer_id, "classId": class_id, "assessmentId": assessment_id}
+        try:
+            self._put_blob(init["uploadUrl"], path, progress)
+        except Exception:
+            self._call("POST", f"{ASSESSMENT}/Assessment/FinishAnswerUpload/V20221024", json={**finish, "status": "failed"})
+            raise
+        self._call("POST", f"{ASSESSMENT}/Assessment/FinishAnswerUpload/V20221024", json={**finish, "status": "publish"})
+        return init
+
+    def _put_blob(self, sas_url: str, path: Path, progress=None) -> None:
+        size = path.stat().st_size
+        stamp = str(int(time.time() * 1000))[6:]
+        ids = []
+        with path.open("rb") as f, httpx.Client(timeout=120) as blob:
+            i = 0
+            while True:
+                chunk = f.read(BLOCK_SIZE)
+                if not chunk and i > 0:
+                    break
+                block_id = base64.b64encode(f"{stamp}{i:05d}".encode()).decode()
+                r = blob.put(f"{sas_url}&comp=block&blockid={block_id}", content=chunk,
+                             headers={"x-ms-blob-type": "BlockBlob", "content-type": "application/octet-stream"})
+                r.raise_for_status()
+                ids.append(block_id)
+                i += 1
+                if progress:
+                    progress(min(i * BLOCK_SIZE, size), size)
+                if not chunk:
+                    break
+            body = '<?xml version="1.0" encoding="utf-8"?><BlockList>' + "".join(f"<Latest>{b}</Latest>" for b in ids) + "</BlockList>"
+            r = blob.put(f"{sas_url}&comp=blocklist", content=body,
+                         headers={"content-type": "text/plain", "x-ms-blob-content-type": "application/octet-stream"})
+            r.raise_for_status()
+
+    def save_answer(self, *, class_id, question_id, version_id, text_html: str):
+        return self._call("POST", f"{ASSESSMENT}/Answer/Save/Individual", json={
+            "questionId": question_id, "text": text_html, "isDraft": True,
+            "versionId": version_id, "classId": class_id, "platform": "web",
+        })
+
+    def delete_answer_file(self, *, class_id, assessment_id, personalized_id, version_id, question_id, content_address):
+        return self._call("POST", f"{ASSESSMENT}/AssessmentAnswer/Delete/AttachmentDraft/V20221107", json={
+            "assessmentPersonalizedId": personalized_id, "contentAddress": content_address, "versionId": version_id,
+            "questionId": question_id, "classId": class_id, "assessmentId": assessment_id,
+        })
+
+    def submit_answer(self, *, class_id, assessment_id, personalized_id):
+        return self._call("POST", f"{ASSESSMENT}/Assessment/{assessment_id}/Answer/Submit", json={
+            "assessmentPersonalizedId": personalized_id, "sessionId": "", "classId": class_id,
+            "platform": "web", "isAutoSubmit": False,
+        })
+
+    # Forum
+
+    @staticmethod
+    def _forum_headers(class_id: str, session_id: str) -> dict:
+        # The web client copies classId and sessionId into headers; without them /Comment says "Thread is null".
+        return {"classId": class_id, "sessionId": session_id}
+
+    def forum_session_info(self, session_id: str) -> dict:
+        return self._call("GET", f"{COURSE}/Forum/Session/{session_id}/Info") or {}
+
+    def forum_threads(self, class_id: str, session_id: str, page: int = 1, size: int = 20) -> dict:
+        return self._call("POST", f"{FORUM}/Thread/Class/{class_id}/Session/{session_id}/Paging/{page}",
+                          json={"TotalDataPerPage": size}) or {}
+
+    def forum_thread(self, class_id: str, thread_id: str) -> dict:
+        return self._call("GET", f"{FORUM}/Forum/{class_id}/Thread/{thread_id}", params={"originMultiClassId": "null"}) or {}
+
+    def forum_comments(self, class_id: str, thread_id: str, limit: int = 200) -> list[dict]:
+        # Without forumId (= classId) the service answers "Thread is null".
+        return self._paged(f"{FORUM}/Comment", {"forumId": class_id, "parentId": thread_id, "sortBy": "Oldest"}, "comments", limit)
+
+    def forum_replies(self, class_id: str, comment_id: str, limit: int = 200) -> list[dict]:
+        return self._paged(f"{FORUM}/Reply", {"forumId": class_id, "parentId": comment_id}, "replies", limit)
+
+    def _paged(self, url: str, body: dict, key: str, limit: int) -> list[dict]:
+        out, token = [], ""
+        while len(out) < limit:
+            data = self._call("POST", url, json={**body, "continuousToken": token}) or {}
+            items = data.get(key) or []
+            out += items
+            token = data.get("continuousToken")
+            if not token or not items:
+                break
+        return out
+
+    def forum_post(self, *, class_id, session_id, parent_id, text_html, comment_type="Comment", file: Path | None = None):
+        payload = {"parentId": parent_id, "quoteId": "", "quoteText": "", "commentType": comment_type, "commentText": text_html}
+        files = {"json": (None, json.dumps(payload))}
+        if file:
+            files["file"] = (file.name, file.read_bytes())
+        return self._call("POST", f"{FORUM}/Comment/Post", headers=self._forum_headers(class_id, session_id), files=files)
+
+    def forum_update(self, *, class_id, session_id, comment_id, text_html):
+        return self._call("POST", f"{FORUM}/Comment/Update", headers=self._forum_headers(class_id, session_id),
+                          json={"id": comment_id, "commentText": text_html})

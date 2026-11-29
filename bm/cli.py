@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 
 import httpx
 
-from .api import Api
+from .api import Api, ApiError
 from .session import AuthError, get_session, jwt_exp
 
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-")
@@ -371,7 +371,7 @@ def cmd_materials(api, args):
 
 
 def strip_html(s: str) -> str:
-    s = re.sub(r"<br\s*/?>|</p>|</li>", "\n", s or "")
+    s = re.sub(r"(<br\s*/?>|</p>|</li>|</div>)[ \t]*\r?\n?", "\n", s or "")
     s = re.sub(r"<[^>]+>", "", s)
     return html.unescape(re.sub(r"\n{3,}", "\n\n", s)).strip()
 
@@ -425,7 +425,7 @@ def cmd_periods(api, args):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="bm", description="Read-only BinusMaya CLI. Uses your Zen browser session.")
+    ap = argparse.ArgumentParser(prog="bm", description="BinusMaya CLI. Uses your Zen browser session. Write commands (submit, draft, unattach, comment, reply, edit) always ask first; add --dry-run to preview.")
     ap.add_argument("--json", action="store_true", help="print raw JSON")
     sub = ap.add_subparsers(dest="cmd")
 
@@ -472,6 +472,8 @@ def main(argv=None):
     p = sub.add_parser("announcements", help="campus announcements; pass an id to read one")
     p.add_argument("id", nargs="?")
     sub.add_parser("periods", help="academic periods")
+    from . import learn
+    learn.add_parsers(sub)
 
     args = ap.parse_args(argv)
     handlers = {
@@ -480,6 +482,7 @@ def main(argv=None):
         "courses": cmd_courses, "grades": cmd_grades, "exams": cmd_exams,
         "attendance": cmd_attendance, "materials": cmd_materials,
         "notifications": cmd_notifications, "announcements": cmd_announcements,
+        **learn.HANDLERS,
     }
     cmd = args.cmd or "today"
     if cmd == "today" and not hasattr(args, "day"):
@@ -490,9 +493,12 @@ def main(argv=None):
     except AuthError as e:
         print(f"bm: {e}", file=sys.stderr)
         return 2
-    except httpx.HTTPError as e:
+    except (httpx.HTTPError, ApiError) as e:
         print(f"bm: request failed: {e}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print("\nbm: cancelled", file=sys.stderr)
+        return 130
     if args.json and out is not None:
         json.dump(out, sys.stdout, indent=2, ensure_ascii=False)
         print()

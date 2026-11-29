@@ -1,6 +1,6 @@
 # bm: BinusMaya CLI
 
-Read-only command line client for BinusMaya. It reuses the session from the Zen browser, so there is no separate login.
+Command line client for BinusMaya. It reuses the session from the Zen browser, so there is no separate login.
 
 ```
 bm                    # today's classes
@@ -18,10 +18,31 @@ bm attendance [--course NAME [--component LEC|LAB]]   # absences vs limit; --cou
 bm materials NAME [--session N | --list] [--component LEC|LAB]   # files, links, forum of the next session
 bm notifications [-n 20] [--unread] [--other]
 bm announcements [ID]       # list, or read one (does not mark it as read)
+bm assessments [--course NAME]        # open assessments, refs a1, a2...
+bm assessment a1                      # instructions, your answer, attempts and feedback
+bm forum COURSE [--session N]         # threads of the active forum session, refs t1, t2...
+bm thread t1                          # thread text and comments, refs c1, c2...
 bm periods
 bm login              # re-import the session from Zen and show token lifetimes
 bm --json <cmd>       # raw API data
 ```
+
+## Write commands
+
+They show exactly what they will do and ask `Proceed? [y/N]`. `--dry-run` sends nothing; `-y` skips the question (needed when stdin is not a terminal).
+
+```
+bm submit a1 --file report.pdf [--file more.zip] [--text "..." | --text-file answer.md]
+bm draft a1 --text "..."              # save without submitting
+bm unattach a1 report                 # remove an uploaded file from the current answer
+bm comment t1 --text "..." [--file x] # comment in a thread
+bm reply c3 --text "..."              # reply to a comment
+bm edit c3 --text "..."               # edit your own comment
+```
+
+Submit refuses: objective quizzes, group work, timed assessments and exams (starting one starts the timer), assessments not open yet, closed deadlines without late submission, and no attempts left. A new attempt on an assessment you already submitted replaces the earlier one for scoring.
+
+Refs (`a1`, `t1`, `c1`) live in `~/.cache/bm/refs.json` and change each time you list again, so check the course and title in the preview.
 
 ## How it works
 
@@ -48,6 +69,13 @@ bm --json <cmd>       # raw API data
 | announcements | `GET .../Announcements/PageSize/{n}/PageNumber/1`; detail `GET .../Announcements/NoRead/{id}` |
 
 Codes inferred from live data: session `isAttend` 1 = present, 2 = absent, 0 = not yet held; resource `progressStatus` 2 = done, 1 = opened, 0 = not opened. Material and attachment URLs are signed blob links and can expire.
+
+| assessments | `GET assessment/Assessment/ClassId/{class}/ClassSessionContent/{csc}/Opening/Platform/Web` (detail); `GET .../ClassId/{class}/Assessment/{id}/Question/Answer/Review/{versionId}` (questions and your answer); `GET .../Feedback/Personalized/{personalizedId}` (attempts) |
+| submit | `POST .../Assessment/{id}/Personalized/{pid}/StartAttempt/V20241023` `{}`, `POST .../Class/{class}/Assessment/{id}/StartAnswer` `{versionId, questionId}`, `POST .../Assessment/InitAnswerUpload` (gives a SAS URL), PUT 4 MiB blocks `&comp=block&blockid=` then `&comp=blocklist`, `POST .../Assessment/FinishAnswerUpload/V20221024` `status: publish`, `POST .../Answer/Save/Individual` `isDraft: true`, `POST .../Assessment/{id}/Answer/Submit` |
+| forum | `POST forum/Thread/Class/{class}/Session/{session}/Paging/1` `{TotalDataPerPage}`; `GET forum/Forum/{class}/Thread/{thread}`; `POST forum/Comment` `{forumId: class, parentId: thread, continuousToken}`; `POST forum/Reply` `{forumId, parentId: comment}` |
+| comment, reply, edit | `POST forum/Comment/Post` multipart `json={parentId, quoteId, quoteText, commentType: Comment\|Reply, commentText}` + optional `file`; `POST forum/Comment/Update` `{id, commentText}` |
+
+Masked threads hide other students' posts until you post. The forum service sometimes throttles (Cosmos 429 inside a 400); `bm` retries up to 3 times.
 
 `binusianId` is the person code (`BN...`) from the stored session. In exam rows, `examShift` is the end time.
 

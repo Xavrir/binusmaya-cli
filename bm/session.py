@@ -41,6 +41,7 @@ class Session:
     role_id: str
     name: str = ""
     person_code: str = ""
+    user_id: str = ""
 
     def headers(self) -> dict:
         return {
@@ -144,6 +145,7 @@ def import_from_zen() -> Session:
         role_id=role["roleId"],
         name=best.get("name", ""),
         person_code=best.get("personCode", ""),
+        user_id=best.get("id", ""),
     )
 
 
@@ -190,8 +192,8 @@ def get_session(force_import: bool = False) -> Session:
     if not pool:
         raise AuthError("no session. Sign in to lms.binus.ac.id in Zen, then run `bm login`.")
     s = max(pool, key=lambda x: jwt_exp(x.token))
-    if not s.person_code and zen:
-        s.person_code = zen.person_code
+    if (not s.person_code or not s.user_id) and zen:
+        s.person_code, s.user_id = zen.person_code, zen.user_id
         cached = None
     if jwt_exp(s.token) - now > 300:
         if s is not cached:
