@@ -278,8 +278,17 @@ def import_from_zen() -> Session:
 
 
 def import_from_paste(raw: str) -> Session:
-    auth = _extract_auth_from_persist(raw)
-    return _finalize_session(_session_from_auth_dict(auth))
+    try:
+        session = _session_from_auth_dict(_extract_auth_from_persist(raw))
+    except AuthError:
+        raise
+    except (ValueError, KeyError, TypeError) as e:
+        raise AuthError(
+            "could not read the pasted session. Copy the whole "
+            "`localStorage.getItem('persist:lms')` value and pipe it in: "
+            "`wl-paste | bm login --paste`."
+        ) from e
+    return _finalize_session(session)
 
 
 def _pick_role(
@@ -317,6 +326,13 @@ def _pick_role(
     return filtered[0]
 
 
+def _json(res: httpx.Response, what: str):
+    try:
+        return res.json()
+    except ValueError as e:
+        raise AuthError(f"{what} returned an unexpected response: {res.text[:200]}") from e
+
+
 def login_device_code(
     *,
     on_code: Callable[[str, str, int], None],
@@ -331,7 +347,7 @@ def login_device_code(
         )
         if dc_res.status_code != 200:
             raise AuthError(f"Microsoft sign-in could not start ({dc_res.status_code}): {dc_res.text[:200]}")
-        dc = dc_res.json()
+        dc = _json(dc_res, "Microsoft sign-in")
         user_code = dc["user_code"]
         verify_uri = dc.get("verification_uri") or "https://microsoft.com/devicelogin"
         interval = max(int(dc.get("interval") or 5), 2)
@@ -343,15 +359,18 @@ def login_device_code(
         azure_token = None
         while time.monotonic() < deadline:
             time.sleep(interval)
-            tok_res = http.post(
-                f"{AZURE_AUTHORITY}/token",
-                data={
-                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-                    "client_id": AZURE_CLIENT_ID,
-                    "device_code": dc["device_code"],
-                },
-            )
-            data = tok_res.json()
+            try:
+                tok_res = http.post(
+                    f"{AZURE_AUTHORITY}/token",
+                    data={
+                        "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                        "client_id": AZURE_CLIENT_ID,
+                        "device_code": dc["device_code"],
+                    },
+                )
+                data = tok_res.json()
+            except (httpx.TransportError, ValueError):
+                continue
             if tok_res.status_code == 200 and data.get("access_token"):
                 azure_token = data["access_token"]
                 break
@@ -378,7 +397,7 @@ def login_device_code(
         )
         if bm_res.status_code != 200:
             raise AuthError(f"BinusMaya rejected the Microsoft login ({bm_res.status_code}): {bm_res.text[:200]}")
-        bm_data = bm_res.json()
+        bm_data = _json(bm_res, "BinusMaya login")
         bm_token = bm_data.get("accessToken")
         bm_refresh = bm_data.get("refreshToken")
         if not bm_token or not bm_refresh:
@@ -390,7 +409,7 @@ def login_device_code(
         )
         if prof_res.status_code != 200:
             raise AuthError(f"could not load BinusMaya profile ({prof_res.status_code}): {prof_res.text[:200]}")
-        profile = prof_res.json()
+        profile = _json(prof_res, "BinusMaya profile")
 
     roles = [role for cat in (profile.get("roleCategories") or []) for role in (cat.get("roles") or [])]
     active = _pick_role(roles, role_filter=role_filter, career_filter=career_filter, choose=choose_role)

@@ -163,21 +163,56 @@ def _print_session(s: Session) -> None:
     print(f"Access token valid {hours:.1f} h, refresh token valid {days:.1f} days")
 
 
+def _ask(prompt: str) -> str:
+    print(prompt, end="", file=sys.stderr, flush=True)
+    return input()
+
+
 def _choose_role_interactive(roles: list[dict]) -> dict:
     if not sys.stdin.isatty():
         return roles[0]
-    print(c("1", "Multiple BinusMaya roles found:"))
+    print(c("1", "Multiple BinusMaya roles found:"), file=sys.stderr)
     for i, r in enumerate(roles, 1):
         desc = " - ".join(x for x in (r.get("academicCareerDesc"), r.get("institutionDesc")) if x)
         primary = c("32", " (primary)") if r.get("isPrimary") else ""
-        print(f"  {i}. {r.get('name')} ({r.get('academicCareer')} {r.get('institution')})  {c('2', desc)}{primary}")
+        print(f"  {i}. {r.get('name')} ({r.get('academicCareer')} {r.get('institution')})  {c('2', desc)}{primary}", file=sys.stderr)
     while True:
-        choice = input(f"Choose role [1-{len(roles)}] (default 1): ").strip()
+        choice = _ask(f"Choose role [1-{len(roles)}] (default 1): ").strip()
         if not choice:
             return roles[0]
         if choice.isdigit() and 1 <= int(choice) <= len(roles):
             return roles[int(choice) - 1]
-        print("Enter a valid number.")
+        print("Enter a valid number.", file=sys.stderr)
+
+
+def _read_pasted_line(prompt: str) -> str:
+    # The persist:lms value is ~700 KB on one line, and a canonical-mode tty cuts a line at 4095 bytes.
+    try:
+        import termios
+    except ImportError:
+        return _ask(prompt)
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    new = termios.tcgetattr(fd)
+    new[3] &= ~(termios.ICANON | termios.ECHO)
+    new[6][termios.VMIN], new[6][termios.VTIME] = 1, 0
+    print(prompt, end="", file=sys.stderr, flush=True)
+    buf = bytearray()
+    try:
+        termios.tcsetattr(fd, termios.TCSANOW, new)
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            end = min((i for i in (chunk.find(b"\n"), chunk.find(b"\r"), chunk.find(b"\x04")) if i >= 0), default=-1)
+            if end >= 0:
+                buf += chunk[:end]
+                break
+            buf += chunk
+    finally:
+        termios.tcsetattr(fd, termios.TCSAFLUSH, old)
+        print(file=sys.stderr)
+    return buf.decode(errors="replace")
 
 
 def cmd_login(args):
@@ -190,7 +225,7 @@ def cmd_login(args):
         if sys.stdin.isatty():
             print("In your browser on lms.binus.ac.id, open DevTools Console and run:", file=sys.stderr)
             print("  copy(localStorage.getItem('persist:lms'))", file=sys.stderr)
-            raw = input("Paste persist:lms value here: ")
+            raw = _read_pasted_line("Paste persist:lms value here, then press Enter: ")
         else:
             raw = sys.stdin.read()
         s = import_from_paste(raw)
@@ -235,9 +270,11 @@ def cmd_day(api, args):
 def cmd_week(api, args):
     start = parse_day(args.start) if args.start else now_wib().date()
     end = start + timedelta(days=args.days - 1)
-    items = api.month(start)
-    if end.month != start.month:
-        items += api.month(end)
+    items = []
+    m = start.replace(day=1)
+    while m <= end:
+        items += api.month(m)
+        m = (m + timedelta(days=32)).replace(day=1)
     if args.json:
         return [i for i in items if start <= dt(i["dateStart"]).date() <= end]
     print_schedule(items, start, end)
@@ -425,9 +462,10 @@ def cmd_attendance(api, args):
             n = mx - absent
             color = "31" if n <= 0 else ("33" if n == 1 else "32")
             left = c(color, f"{n} absence{'s' if n != 1 else ''} left" if n > 0 else "limit reached")
+        progress = f"session {a.get('totalSessionDone')} of {a.get('totalSession')}"
         print(f"{c('1', a.get('courseTitleEn', ''))}  {c('2', a.get('ssrComponent', '') + ' ' + a.get('classCode', ''))}  "
               f"present {a.get('totalPresent')}/{a.get('totalSessionDone')}  absent {absent}/{mx}  {left}  "
-              f"{c('2', f'session {a.get('totalSessionDone')} of {a.get('totalSession')}')}")
+              f"{c('2', progress)}")
 
 
 def cmd_materials(api, args):

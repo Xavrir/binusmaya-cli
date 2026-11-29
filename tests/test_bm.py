@@ -308,6 +308,124 @@ class TestLearnGuards(unittest.TestCase):
         out = learn.text_to_html("Check <tag> at https://example.com/a\nNext line")
         self.assertEqual(out, 'Check &lt;tag&gt; at <a href="https://example.com/a">https://example.com/a</a><br>Next line')
 
+class _Resp:
+    def __init__(self, status: int, text: str = "{}"):
+        self.status_code = status
+        self.text = text
+        self.content = text.encode()
+
+    def json(self):
+        return json.loads(self.text)
+
+
+def _api(token: str = "tok-old"):
+    from bm import api as api_mod
+
+    s = session.Session(
+        token=token, refresh_token="r", role_org_id="o", academic_career="RS1",
+        institution="BNS01", role_name="Student", role_id="1",
+    )
+    return api_mod, api_mod.Api(s)
+
+
+class TestApiCall(unittest.TestCase):
+    def test_success_body_mentioning_throttle_is_not_resent(self):
+        api_mod, api = _api()
+        body = json.dumps({"commentText": "TooManyRequests from Cosmos"})
+        with mock.patch.object(api.http, "request", return_value=_Resp(200, body)) as req:
+            self.assertEqual(api._call("POST", "https://x/Comment"), json.loads(body))
+        self.assertEqual(req.call_count, 1)
+
+    def test_throttled_400_is_retried(self):
+        api_mod, api = _api()
+        replies = [_Resp(400, '{"code":"TooManyRequests"}'), _Resp(200, '{"ok":true}')]
+        with mock.patch.object(api.http, "request", side_effect=replies), mock.patch.object(api_mod.time, "sleep"):
+            self.assertEqual(api._call("GET", "https://x"), {"ok": True})
+
+    def test_parallel_401s_refresh_once(self):
+        import threading
+
+        api_mod, api = _api()
+        barrier = threading.Barrier(6)
+
+        def request(method, url, headers=None, **kw):
+            if headers["Authorization"] == "Bearer tok-old":
+                barrier.wait(timeout=5)
+                return _Resp(401)
+            return _Resp(200, '{"ok":true}')
+
+        def fake_refresh(s):
+            s.token = "tok-new"
+            return s
+
+        with mock.patch.object(api.http, "request", side_effect=request), \
+                mock.patch.object(api_mod, "refresh", side_effect=fake_refresh) as ref:
+            out = api._map(lambda i: api._call("GET", f"https://x/{i}"), range(6))
+        self.assertEqual(out, [{"ok": True}] * 6)
+        self.assertEqual(ref.call_count, 1)
+
+
+class TestPasteErrors(unittest.TestCase):
+    def test_malformed_paste_raises_auth_error(self):
+        bad = [
+            "U2FsdGVkX1abc",
+            "U2FsdGVkX1" + base64.b64encode(b"x" * 21).decode(),
+            json.dumps({"auth": json.dumps({"token": "t", "refreshToken": "r", "activeRole": {"name": "x"}})}),
+        ]
+        for raw in bad:
+            with self.subTest(raw=raw[:30]), self.assertRaises(session.AuthError):
+                session.import_from_paste(raw)
+
+
+class TestWeekRange(unittest.TestCase):
+    def test_week_fetches_every_month_in_range(self):
+        fetched = []
+
+        class FakeApi:
+            def month(self, d):
+                fetched.append(d)
+                return []
+
+        args = Namespace(start="2026-11-25", days=45, json=True)
+        cli.cmd_week(FakeApi(), args)
+        self.assertEqual(fetched, [date(2026, 11, 1), date(2026, 12, 1), date(2027, 1, 1)])
+
+
+class TestRoleMenuStream(unittest.TestCase):
+    def test_role_menu_goes_to_stderr(self):
+        roles = [{"name": "Student"}, {"name": "Lecturer"}]
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(cli.sys, "stdin") as stdin, mock.patch("builtins.input", return_value="2"), \
+                mock.patch.object(cli.sys, "stdout", out), mock.patch.object(cli.sys, "stderr", err):
+            stdin.isatty.return_value = True
+            self.assertEqual(cli._choose_role_interactive(roles), roles[1])
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("Multiple BinusMaya roles", err.getvalue())
+
+
+class TestPastedLineOnTty(unittest.TestCase):
+    def test_reads_line_longer_than_tty_limit(self):
+        import pty
+        import threading
+
+        master, slave = pty.openpty()
+        payload = b"A" * 300_000
+        try:
+            with open(slave, "rb", buffering=0, closefd=False) as tty_in, \
+                    mock.patch.object(cli.sys, "stdin", tty_in), mock.patch.object(cli.sys, "stderr", io.StringIO()):
+                result = {}
+                t = threading.Thread(target=lambda: result.setdefault("v", cli._read_pasted_line("> ")))
+                t.start()
+                time.sleep(0.2)
+                for i in range(0, len(payload), 4096):
+                    os.write(master, payload[i:i + 4096])
+                os.write(master, b"\r")
+                t.join(timeout=10)
+            self.assertEqual(len(result["v"]), len(payload))
+        finally:
+            os.close(master)
+            os.close(slave)
+
 
 if __name__ == "__main__":
     unittest.main()

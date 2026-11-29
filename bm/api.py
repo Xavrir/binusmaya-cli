@@ -1,5 +1,6 @@
 import base64
 import json
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
@@ -27,23 +28,32 @@ class Api:
     def __init__(self, session: Session):
         self.s = session
         self.http = httpx.Client(timeout=30)
+        self._refresh_lock = threading.Lock()
+
+    def _refresh(self, stale_token: str) -> None:
+        # _map runs calls in parallel; only the first 401 may spend the rotating refresh token.
+        with self._refresh_lock:
+            if self.s.token == stale_token:
+                self.s = refresh(self.s)
 
     def _call(self, method: str, url: str, headers: dict | None = None, **kw):
         refreshed = False
         for attempt in range(4):
             h = self.s.headers()
+            sent_token = self.s.token
             if "files" in kw:
                 h.pop("Content-Type", None)
             h.update(headers or {})
             r = self.http.request(method, url, headers=h, **kw)
             if r.status_code == 401 and not refreshed:
-                self.s = refresh(self.s)
+                self._refresh(sent_token)
                 refreshed = True
                 continue
             if r.status_code == 401:
                 raise AuthError("BinusMaya rejected the session. Run `bm login` to sign in again.")
             # The forum's Cosmos DB throttles with a 400 that wraps a 429 and says no changes were made.
-            if (r.status_code == 429 or "TooManyRequests" in r.text[:300]) and attempt < 3:
+            throttled = r.status_code == 429 or (r.status_code == 400 and "TooManyRequests" in r.text[:300])
+            if throttled and attempt < 3:
                 time.sleep(2 * (attempt + 1))
                 continue
             if r.status_code >= 400:
