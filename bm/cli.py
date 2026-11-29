@@ -183,6 +183,87 @@ def cmd_next(api, args):
         print(f"  {c('33', where + '  ' + i.get('classDeliveryMode', ''))}")
 
 
+def cmd_courses(api, args):
+    items = api.classes(args.period or api.running_period())
+    if args.json:
+        return items
+    for cl in items:
+        sks = int(float(cl.get("nSkst") or 0)) + int(float(cl.get("nSksp") or 0))
+        print(f"{c('1', cl.get('courseTitleEn', ''))}  {c('2', cl.get('courseCode', ''))}  {cl.get('classCode', '')} {cl.get('ssrComponent', '')}  {sks} SKS")
+
+
+def _num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def cmd_grades(api, args):
+    period = args.period or api.running_period()
+    by_course = {}
+    for cl in api.classes(period):
+        by_course.setdefault(cl["crseId"], cl)
+    grades = api._map(lambda crse: api.grade(period, crse), list(by_course))
+    if args.json:
+        return grades
+    for g in grades:
+        print(f"{c('1', g.get('courseDesc', ''))}  {c('2', g.get('courseCode', ''))}  "
+              f"final {c('1;32', str(g.get('score')))} ({g.get('grade')})")
+        earned = weight_done = 0.0
+        for d in sorted(g.get("scoreDetail") or [], key=lambda d: d.get("lamTypeDesc", "")):
+            score = _num(d.get("score"))
+            date_ = d.get("scoreDate", "")[:10]
+            when = c("2", f"  {date_}") if date_ and not date_.startswith("0001") else ""
+            shown = c("1", str(d.get("score"))) if score is not None else c("2", str(d.get("score")))
+            print(f"  {d.get('lamTypeDesc', d.get('lamType', '')):<32} {d.get('weight', 0):>3}%  {shown}{when}")
+            if score is not None:
+                earned += score * d.get("weight", 0) / 100
+                weight_done += d.get("weight", 0)
+        if weight_done:
+            print(c("2", f"  so far: {earned:.1f} of {weight_done:.0f} weighted points ({earned / weight_done * 100:.0f}% on scored parts)"))
+
+
+def cmd_exams(api, args):
+    classes = api.classes(args.period or api.running_period())
+    jobs = [(cl, t) for cl in classes for t in ("MID", "FIN")]
+    results = api._map(lambda j: (j[0], api.exams(*j)), jobs)
+    if args.json:
+        return [r for _, r in results]
+    rows, seen, warnings = [], set(), []
+    for cl, r in results:
+        if r.get("eligibleStatus") not in (None, 1):
+            warnings.append(f"{cl.get('courseTitleEn')}: not eligible ({'; '.join(r.get('eligibleDescs') or [])})")
+        for e in r.get("listExam") or []:
+            key = (e.get("courseCode"), e.get("examType"), e.get("class"), e.get("startDate"))
+            if key not in seen:
+                seen.add(key)
+                rows.append(e)
+    today = date.today()
+    rows.sort(key=lambda e: (e.get("startDate", ""), e.get("startTime", "")))
+    if args.upcoming:
+        rows = [e for e in rows if dt(e["startDate"]).date() >= today]
+    if not rows:
+        print(c("2", "No exams scheduled yet."))
+    for e in rows:
+        d = dt(e["startDate"]).date()
+        past = d < today
+        head = f"{d:%a %d %b %Y}  {e.get('startTime', '')}"
+        if e.get("examShift"):
+            # examShift holds the end time, e.g. startTime 10:00, examShift 11:40.
+            head += f"-{e['examShift']}"
+        place = "  ".join(x for x in (
+            "onsite" if e.get("isOnsite") else "online",
+            f"{(e.get('location') or '').title()} {e.get('room') or ''}".strip(),
+            f"seat {e['chairNumber']}" if e.get("chairNumber") else "",
+        ) if x)
+        status = c("32", "attended") if e.get("isAttend") else (c("31", "absent") if past else "")
+        print(c("2" if past else "1;36", head) + f"  {c('35', e.get('examType', ''))}  {status}")
+        print(f"  {c('1', e.get('courseTitle', ''))}  {c('2', e.get('class', ''))}  {c('33', place)}")
+    for w in warnings:
+        print(c("31", w))
+
+
 def cmd_periods(api, args):
     items = api.periods()
     if args.json:
@@ -216,12 +297,20 @@ def main(argv=None):
     p.add_argument("--type", help="filter by type: assessment, forum, document, link, wifi")
     p.add_argument("--course", help="filter by course name")
     sub.add_parser("next", help="ongoing or next class")
+    p = sub.add_parser("courses", help="your classes this period")
+    p.add_argument("--period", help="academic period code, e.g. 2610 (default: running)")
+    p = sub.add_parser("grades", help="score breakdown per course")
+    p.add_argument("--period", help="academic period code, e.g. 2520 (default: running)")
+    p = sub.add_parser("exams", help="mid and final exam schedule")
+    p.add_argument("--period", help="academic period code (default: running)")
+    p.add_argument("--upcoming", action="store_true", help="hide past exams")
     sub.add_parser("periods", help="academic periods")
 
     args = ap.parse_args(argv)
     handlers = {
         "login": cmd_login, "today": cmd_day, "tomorrow": cmd_day, "day": cmd_day,
         "week": cmd_week, "month": cmd_month, "tasks": cmd_tasks, "next": cmd_next, "periods": cmd_periods,
+        "courses": cmd_courses, "grades": cmd_grades, "exams": cmd_exams,
     }
     cmd = args.cmd or "today"
     if cmd == "today" and not hasattr(args, "day"):

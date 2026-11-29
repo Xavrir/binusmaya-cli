@@ -11,6 +11,9 @@ bm next               # ongoing or next class
 bm tasks              # open to-do items, sorted by due time
 bm tasks --overdue    # past-due items
 bm tasks --type assessment|forum|document|link [--course NAME] [--attendance] [--all]
+bm courses [--period 2610]
+bm grades [--period 2520]   # score breakdown per course, with weighted progress
+bm exams [--upcoming]       # mid and final exam date, time, room, seat, attendance
 bm periods
 bm login              # re-import the session from Zen and show token lifetimes
 bm --json <cmd>       # raw API data
@@ -31,6 +34,11 @@ bm --json <cmd>       # raw API data
 | tasks | `GET apim-bm7-prod-web/func-bm7-course-prod/Widget/ToDo?type=upcoming\|outdated` |
 | next | `GET .../ClassSession/OngoingUpcoming/StudentAndLecturer2` |
 | periods | `GET .../AcademicPeriod/Student` |
+| courses | `GET .../Course/Period/{p}/ClassComponentList/Student`, then `.../Component/{comp}/LastUpdatedDate/Student` (class ids), then `.../ClassSession/Class/{id}/Student` |
+| grades | `POST .../Gradebook/GetGrade` body `{academicPeriod, crseId, binusianId}` (the path the LMS uses for RS1) |
+| exams | `POST apim-bm7-assessment-prod/func-bm7-assessment-prod/ExamPass/GetExamScheduleScoring` body `{binusianID: [..], academicPeriod, academicCareer, classNumber, examType: MID\|FIN}` |
+
+`binusianId` is the person code (`BN...`) from the stored session. In exam rows, `examShift` is the end time.
 
 Every call needs the role headers `rOId`, `academicCareer`, `institution`, `roleName`, `roleId`.
 
