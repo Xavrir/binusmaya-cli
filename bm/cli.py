@@ -1,31 +1,61 @@
 import argparse
 import html
 import json
+import os
 import re
 import sys
 import time
+import webbrowser
 from datetime import date, datetime, timedelta, timezone
+from importlib.metadata import PackageNotFoundError, version
 
 import httpx
 
 from .api import Api, ApiError
-from .session import AuthError, get_session, jwt_exp
+from .session import (
+    AuthError,
+    SESSION_FILE,
+    Session,
+    get_session,
+    import_from_browser,
+    import_from_paste,
+    jwt_exp,
+    login_device_code,
+    logout,
+)
 
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-")
-TTY = sys.stdout.isatty()
+WIB = timezone(timedelta(hours=7))
+_NO_COLOR = False
+
+try:
+    __version__ = version("binusmaya-cli")
+except PackageNotFoundError:
+    __version__ = "0.1.0"
+
+
+def _color_enabled() -> bool:
+    return not _NO_COLOR and not os.environ.get("NO_COLOR") and sys.stdout.isatty()
 
 
 def c(code: str, s: str) -> str:
-    return f"\033[{code}m{s}\033[0m" if TTY else s
+    return f"\033[{code}m{s}\033[0m" if _color_enabled() else s
+
+
+def now_wib() -> datetime:
+    return datetime.now(WIB)
 
 
 def dt(s: str) -> datetime:
-    return datetime.fromisoformat(s[:19])
+    base = datetime.fromisoformat(s[:19])
+    if s.endswith("Z"):
+        return base.replace(tzinfo=timezone.utc).astimezone(WIB)
+    return base.replace(tzinfo=WIB)
 
 
 def parse_day(s: str) -> date:
     s = s.lower()
-    today = date.today()
+    today = now_wib().date()
     if s in ("today", "now"):
         return today
     if s == "tomorrow":
@@ -86,7 +116,7 @@ def print_tasks(items: list[dict]) -> None:
         print(c("2", "Nothing here."))
         return
     items.sort(key=lambda t: t.get("endDate") or "")
-    now = datetime.now()
+    now = now_wib()
     for t in items:
         res = t.get("resource") or {}
         course = res.get("courseTitleEn") or res.get("courseTitleId") or "?"
@@ -108,12 +138,90 @@ def print_tasks(items: list[dict]) -> None:
         print(f"  {c('2', 'due')} {due}  {tag}")
 
 
-def cmd_login(api, args):
-    s = api.s
+def _session_summary(s: Session) -> dict:
+    now = time.time()
+    access_exp = jwt_exp(s.token)
+    refresh_exp = jwt_exp(s.refresh_token)
+    return {
+        "name": s.name,
+        "email": s.email,
+        "personCode": s.person_code,
+        "userId": s.user_id,
+        "role": s.role_name,
+        "academicCareer": s.academic_career,
+        "institution": s.institution,
+        "accessTokenHoursLeft": round(max(0.0, (access_exp - now) / 3600), 2),
+        "refreshTokenDaysLeft": round(max(0.0, (refresh_exp - now) / 86400), 2),
+    }
+
+
+def _print_session(s: Session) -> None:
     hours = (jwt_exp(s.token) - time.time()) / 3600
     days = (jwt_exp(s.refresh_token) - time.time()) / 86400
-    print(f"Signed in as {s.name} ({s.role_name}, {s.academic_career} {s.institution})")
+    who = f"{s.name} <{s.email}>" if s.email else s.name
+    print(f"Signed in as {c('1', who)} ({s.role_name}, {s.academic_career} {s.institution})")
     print(f"Access token valid {hours:.1f} h, refresh token valid {days:.1f} days")
+
+
+def _choose_role_interactive(roles: list[dict]) -> dict:
+    if not sys.stdin.isatty():
+        return roles[0]
+    print(c("1", "Multiple BinusMaya roles found:"))
+    for i, r in enumerate(roles, 1):
+        desc = " - ".join(x for x in (r.get("academicCareerDesc"), r.get("institutionDesc")) if x)
+        primary = c("32", " (primary)") if r.get("isPrimary") else ""
+        print(f"  {i}. {r.get('name')} ({r.get('academicCareer')} {r.get('institution')})  {c('2', desc)}{primary}")
+    while True:
+        choice = input(f"Choose role [1-{len(roles)}] (default 1): ").strip()
+        if not choice:
+            return roles[0]
+        if choice.isdigit() and 1 <= int(choice) <= len(roles):
+            return roles[int(choice) - 1]
+        print("Enter a valid number.")
+
+
+def cmd_login(args):
+    if args.status:
+        s = get_session()
+    elif args.from_browser is not None:
+        browser = None if args.from_browser == "auto" else args.from_browser
+        s = import_from_browser(browser)
+    elif args.paste:
+        if sys.stdin.isatty():
+            print("In your browser on lms.binus.ac.id, open DevTools Console and run:", file=sys.stderr)
+            print("  copy(localStorage.getItem('persist:lms'))", file=sys.stderr)
+            raw = input("Paste persist:lms value here: ")
+        else:
+            raw = sys.stdin.read()
+        s = import_from_paste(raw)
+    else:
+        def on_code(url: str, code: str, expires_in: int):
+            print(f"Sign in with your BINUS Microsoft account ({expires_in // 60} min timeout):", file=sys.stderr)
+            print(f"  1. Open:       {c('1;36', url)}", file=sys.stderr)
+            print(f"  2. Enter code: {c('1;33', code)}", file=sys.stderr)
+            if args.open:
+                webbrowser.open(url)
+            print(c("2", "Waiting for sign-in... (Ctrl+C to cancel)"), file=sys.stderr)
+
+        s = login_device_code(
+            on_code=on_code,
+            role_filter=args.role,
+            career_filter=args.career,
+            choose_role=_choose_role_interactive if sys.stdin.isatty() else None,
+        )
+    if args.json:
+        return _session_summary(s)
+    _print_session(s)
+
+
+def cmd_logout(args):
+    had = logout()
+    if args.json:
+        return {"loggedOut": True, "hadSession": had}
+    if had:
+        print(f"Logged out. Removed {SESSION_FILE}.")
+    else:
+        print("Already logged out.")
 
 
 def cmd_day(api, args):
@@ -125,7 +233,7 @@ def cmd_day(api, args):
 
 
 def cmd_week(api, args):
-    start = parse_day(args.start) if args.start else date.today()
+    start = parse_day(args.start) if args.start else now_wib().date()
     end = start + timedelta(days=args.days - 1)
     items = api.month(start)
     if end.month != start.month:
@@ -136,7 +244,7 @@ def cmd_week(api, args):
 
 
 def cmd_month(api, args):
-    d = date.fromisoformat(args.month + "-01") if args.month else date.today().replace(day=1)
+    d = date.fromisoformat(args.month + "-01") if args.month else now_wib().date().replace(day=1)
     items = api.month(d)
     if args.json:
         return items
@@ -154,7 +262,7 @@ def cmd_tasks(api, args):
             if key not in seen:
                 seen.add(key)
                 items.append(t)
-    now = datetime.now()
+    now = now_wib()
     if not args.all:
         late = lambda t: task_end(t) is not None and task_end(t) < now
         items = [t for t in items if late(t) == args.overdue]
@@ -240,7 +348,7 @@ def cmd_exams(api, args):
             if key not in seen:
                 seen.add(key)
                 rows.append(e)
-    today = date.today()
+    today = now_wib().date()
     rows.sort(key=lambda e: (e.get("startDate", ""), e.get("startTime", "")))
     if args.upcoming:
         rows = [e for e in rows if dt(e["startDate"]).date() >= today]
@@ -270,7 +378,7 @@ PROGRESS = {2: ("done", "32"), 1: ("opened", "33"), 0: ("not opened", "2")}
 
 
 def utc_to_local(s: str) -> datetime:
-    return datetime.fromisoformat(s[:19]).replace(tzinfo=timezone.utc).astimezone().replace(tzinfo=None)
+    return datetime.fromisoformat(s[:19]).replace(tzinfo=timezone.utc).astimezone()
 
 
 def match_classes(api, args) -> list[dict]:
@@ -291,7 +399,7 @@ def cmd_attendance(api, args):
         data = api._map(lambda cl: api.session_attendance(cl["classId"]), hits)
         if args.json:
             return data
-        now = datetime.now()
+        now = now_wib()
         for cl, d in zip(hits, data):
             print(c("1", f"{cl.get('courseTitleEn')}  {cl.get('ssrComponent')} {cl.get('classCode')}") +
                   f"  present {d.get('totalPresent')}/{d.get('totalSessionDone')}, max absent {d.get('totalMaxAbsent')}")
@@ -304,7 +412,7 @@ def cmd_attendance(api, args):
                 if s.get("dispensation"):
                     label += ", dispensation"
                 rules = ", ".join(f"{r['indicatorName']} {'ok' if r.get('isMet') else 'missing'}" for r in s.get("rulesIndicators") or [])
-                print(f"  S{s.get('classSessionNumber'):<3} {start:%a %d %b %H:%M}  {c(color, label):<20}  {c('2', rules)}")
+                print(f"  S{s.get('classSessionNumber'):<3} {start:%a %d %b %H:%M}  {c(color, f'{label:<20}')}  {c('2', rules)}")
         return
     items = api.attendance_summary(args.period or api.running_period())
     if args.json:
@@ -337,7 +445,7 @@ def cmd_materials(api, args):
         if args.session:
             pick = [s for s in sessions if str(s.get("classSessionNumber")) == str(args.session)]
         else:
-            now = datetime.now()
+            now = now_wib()
             pick = [s for s in sessions if s.get("dateEnd") and utc_to_local(s["dateEnd"]) >= now][:1] or sessions[-1:]
         for s in pick:
             r = api.session_resources(s["id"])
@@ -425,59 +533,81 @@ def cmd_periods(api, args):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="bm", description="BinusMaya CLI. Uses your Zen browser session. Write commands (submit, draft, unattach, comment, reply, edit) always ask first; add --dry-run to preview.")
-    ap.add_argument("--json", action="store_true", help="print raw JSON")
+    global _NO_COLOR
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print raw JSON")
+    common.add_argument("--no-color", action="store_true", default=argparse.SUPPRESS, help="disable colored output")
+
+    ap = argparse.ArgumentParser(prog="bm", description="BinusMaya CLI. Sign in with `bm login`. Write commands (submit, draft, unattach, comment, reply, edit) always ask first; add --dry-run to preview.")
+    ap.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
+    ap.add_argument("--json", action="store_true", default=False, help="print raw JSON")
+    ap.add_argument("--no-color", action="store_true", default=False, help="disable colored output")
     sub = ap.add_subparsers(dest="cmd")
 
-    sub.add_parser("login", help="import the session from Zen and show its status")
-    p = sub.add_parser("today", help="today's classes")
+    p = sub.add_parser("login", parents=[common], help="sign in with BINUS Microsoft SSO (or --from-browser / --paste / --status)")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--status", action="store_true", help="show current signed-in user and token status")
+    mode.add_argument(
+        "--from-browser",
+        nargs="?",
+        const="auto",
+        metavar="BROWSER",
+        help="import an existing session from Zen, Firefox, LibreWolf, or Floorp",
+    )
+    mode.add_argument("--paste", action="store_true", help="import a persist:lms value pasted from browser DevTools (or stdin)")
+    p.add_argument("--open", action="store_true", help="open the Microsoft sign-in page in your browser")
+    p.add_argument("--role", help="preferred BinusMaya role name when your account has multiple roles")
+    p.add_argument("--career", help="preferred academic career code, e.g. RS1")
+    sub.add_parser("logout", parents=[common], help="remove your cached BinusMaya session and refs")
+    p = sub.add_parser("today", parents=[common], help="today's classes")
     p.set_defaults(day="today")
-    p = sub.add_parser("tomorrow", help="tomorrow's classes")
+    p = sub.add_parser("tomorrow", parents=[common], help="tomorrow's classes")
     p.set_defaults(day="tomorrow")
-    p = sub.add_parser("day", help="classes on one day (YYYY-MM-DD, mon..sun, tomorrow)")
+    p = sub.add_parser("day", parents=[common], help="classes on one day (YYYY-MM-DD, mon..sun, tomorrow)")
     p.add_argument("day")
-    p = sub.add_parser("week", help="classes for the next 7 days")
+    p = sub.add_parser("week", parents=[common], help="classes for the next 7 days")
     p.add_argument("start", nargs="?")
     p.add_argument("--days", type=int, default=7)
-    p = sub.add_parser("month", help="classes in a month (YYYY-MM)")
+    p = sub.add_parser("month", parents=[common], help="classes in a month (YYYY-MM)")
     p.add_argument("month", nargs="?")
-    p = sub.add_parser("tasks", help="to-do items (materials, forums, assessments)")
+    p = sub.add_parser("tasks", parents=[common], help="to-do items (materials, forums, assessments)")
     p.add_argument("--overdue", action="store_true", help="show past-due items")
     p.add_argument("--all", action="store_true", help="upcoming and past-due")
     p.add_argument("--attendance", action="store_true", help="include wifi attendance items")
     p.add_argument("--type", help="filter by type: assessment, forum, document, link, wifi")
     p.add_argument("--course", help="filter by course name")
-    sub.add_parser("next", help="ongoing or next class")
-    p = sub.add_parser("courses", help="your classes this period")
+    sub.add_parser("next", parents=[common], help="ongoing or next class")
+    p = sub.add_parser("courses", parents=[common], help="your classes this period")
     p.add_argument("--period", help="academic period code, e.g. 2610 (default: running)")
-    p = sub.add_parser("grades", help="score breakdown per course")
+    p = sub.add_parser("grades", parents=[common], help="score breakdown per course")
     p.add_argument("--period", help="academic period code, e.g. 2520 (default: running)")
-    p = sub.add_parser("exams", help="mid and final exam schedule")
+    p = sub.add_parser("exams", parents=[common], help="mid and final exam schedule")
     p.add_argument("--period", help="academic period code (default: running)")
     p.add_argument("--upcoming", action="store_true", help="hide past exams")
-    p = sub.add_parser("attendance", help="attendance per class; --course for each session")
+    p = sub.add_parser("attendance", parents=[common], help="attendance per class; --course for each session")
     p.add_argument("--course", help="course name or code (shows each session)")
     p.add_argument("--component", help="LEC or LAB")
     p.add_argument("--period", help="academic period code (default: running)")
-    p = sub.add_parser("materials", help="materials of the current or a chosen session")
+    p = sub.add_parser("materials", parents=[common], help="materials of the current or a chosen session")
     p.add_argument("course", help="course name or code")
     p.add_argument("--session", help="session number (default: the next one)")
     p.add_argument("--component", help="LEC or LAB")
     p.add_argument("--list", action="store_true", help="list sessions with dates")
     p.add_argument("--period", help="academic period code (default: running)")
-    p = sub.add_parser("notifications", help="LMS notifications, newest first")
+    p = sub.add_parser("notifications", parents=[common], help="LMS notifications, newest first")
     p.add_argument("-n", "--limit", type=int, default=20)
     p.add_argument("--unread", action="store_true", help="only unread")
     p.add_argument("--other", action="store_true", help="notifications from other BINUS apps")
-    p = sub.add_parser("announcements", help="campus announcements; pass an id to read one")
+    p = sub.add_parser("announcements", parents=[common], help="campus announcements; pass an id to read one")
     p.add_argument("id", nargs="?")
-    sub.add_parser("periods", help="academic periods")
+    sub.add_parser("periods", parents=[common], help="academic periods")
     from . import learn
-    learn.add_parsers(sub)
+    learn.add_parsers(sub, parents=[common])
 
     args = ap.parse_args(argv)
+    _NO_COLOR = bool(args.no_color)
     handlers = {
-        "login": cmd_login, "today": cmd_day, "tomorrow": cmd_day, "day": cmd_day,
+        "today": cmd_day, "tomorrow": cmd_day, "day": cmd_day,
         "week": cmd_week, "month": cmd_month, "tasks": cmd_tasks, "next": cmd_next, "periods": cmd_periods,
         "courses": cmd_courses, "grades": cmd_grades, "exams": cmd_exams,
         "attendance": cmd_attendance, "materials": cmd_materials,
@@ -488,8 +618,13 @@ def main(argv=None):
     if cmd == "today" and not hasattr(args, "day"):
         args.day = "today"
     try:
-        api = Api(get_session(force_import=cmd == "login"))
-        out = handlers[cmd](api, args)
+        if cmd == "login":
+            out = cmd_login(args)
+        elif cmd == "logout":
+            out = cmd_logout(args)
+        else:
+            api = Api(get_session())
+            out = handlers[cmd](api, args)
     except AuthError as e:
         print(f"bm: {e}", file=sys.stderr)
         return 2

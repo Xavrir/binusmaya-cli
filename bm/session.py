@@ -7,23 +7,35 @@ import shutil
 import sqlite3
 import tempfile
 import time
-from dataclasses import dataclass, asdict
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 import cramjam
 import httpx
 from Crypto.Cipher import AES
 
+from . import refs
+
 # redux-persist-transform-encrypt passphrase, public in the LMS bundle (main.*.chunk.js).
 PERSIST_KEY = b"%v$4T!9CRqE_[G-="
 IDENTITY = "https://apim-bm7-prod-web.azure-api.net/func-bm7-identity-prod"
+PROFILE = "https://apim-bm7-prod-web.azure-api.net/func-bm7-profile-prod"
 # subscriptionKeyLMSBM7, public in the LMS bundle.
 SUBSCRIPTION_KEY = "4fbaae42f0a1443b8d80d68cc4c24c08"
+# Public Azure AD (Microsoft Entra ID) SPA/public client used by lms.binus.ac.id.
+AZURE_TENANT_ID = "3485b963-82ba-4a6f-810f-b5cc226ff898"
+AZURE_CLIENT_ID = "ad768ba0-0059-46cf-ac71-c4e627361377"
+AZURE_AUTHORITY = f"https://login.microsoftonline.com/{AZURE_TENANT_ID}/oauth2/v2.0"
+
+CLAIM_ID = "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier"
+CLAIM_NAME = "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name"
+CLAIM_EMAIL = "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress"
+
 LMS_ORIGIN = "https+++lms.binus.ac.id"
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "bm"
 SESSION_FILE = CONFIG_DIR / "session.json"
-ZEN_DIR = Path(os.environ.get("BM_ZEN_DIR", Path.home() / ".zen"))
 
 
 class AuthError(RuntimeError):
@@ -42,6 +54,7 @@ class Session:
     name: str = ""
     person_code: str = ""
     user_id: str = ""
+    email: str = ""
 
     def headers(self) -> dict:
         return {
@@ -55,12 +68,20 @@ class Session:
         }
 
 
-def jwt_exp(token: str) -> float:
+def jwt_claims(token: str) -> dict:
     try:
         payload = token.split(".")[1]
-        return json.loads(base64.urlsafe_b64decode(payload + "=="))["exp"]
+        payload += "=" * (-len(payload) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload))
     except Exception:
-        return 0
+        return {}
+
+
+def jwt_exp(token: str) -> float:
+    try:
+        return float(jwt_claims(token)["exp"])
+    except Exception:
+        return 0.0
 
 
 def _cryptojs_decrypt(blob: str):
@@ -73,11 +94,81 @@ def _cryptojs_decrypt(blob: str):
         prev = hashlib.md5(prev + PERSIST_KEY + salt).digest()
         key_iv += prev
     pt = AES.new(key_iv[:32], AES.MODE_CBC, key_iv[32:48]).decrypt(ct)
-    return json.loads(pt[: -pt[-1]])
+    pad = pt[-1]
+    if not 1 <= pad <= 16:
+        raise AuthError("invalid persist padding")
+    return json.loads(pt[:-pad])
 
 
-def _zen_profiles() -> list[Path]:
-    ini = ZEN_DIR / "profiles.ini"
+def _session_from_auth_dict(auth: dict) -> Session:
+    role = auth.get("activeRole")
+    if not auth.get("token") or not auth.get("refreshToken") or not role:
+        raise AuthError("session data is missing token or active role.")
+    claims = jwt_claims(auth["token"])
+    return Session(
+        token=auth["token"],
+        refresh_token=auth["refreshToken"],
+        role_org_id=auth.get("activeRoleOrganizationId") or role["roleOrganizationId"],
+        academic_career=role["academicCareer"],
+        institution=role["institution"],
+        role_name=role["name"],
+        role_id=role["roleId"],
+        name=auth.get("name") or claims.get(CLAIM_NAME, ""),
+        person_code=auth.get("personCode", ""),
+        user_id=auth.get("id") or claims.get(CLAIM_ID, ""),
+        email=auth.get("email") or auth.get("originalLoginEmail") or claims.get(CLAIM_EMAIL, ""),
+    )
+
+
+def _browser_roots(browser: str | None = None) -> list[Path]:
+    home = Path.home()
+    appdata = Path(os.environ["APPDATA"]) if os.environ.get("APPDATA") else None
+    env_zen = os.environ.get("BM_ZEN_DIR")
+
+    by_browser: dict[str, list[Path]] = {
+        "zen": [
+            *([] if not env_zen else [Path(env_zen)]),
+            home / ".zen",
+            home / ".var/app/app.zen_browser.zen/.zen",
+            home / "snap/zen-browser/common/.zen",
+            home / "Library/Application Support/zen",
+            *([] if not appdata else [appdata / "zen"]),
+        ],
+        "firefox": [
+            home / ".mozilla/firefox",
+            home / ".var/app/org.mozilla.firefox/.mozilla/firefox",
+            home / "snap/firefox/common/.mozilla/firefox",
+            home / "Library/Application Support/Firefox",
+            *([] if not appdata else [appdata / "Mozilla/Firefox"]),
+        ],
+        "librewolf": [
+            home / ".librewolf",
+            home / "Library/Application Support/LibreWolf",
+            *([] if not appdata else [appdata / "librewolf"]),
+        ],
+        "floorp": [
+            home / ".floorp",
+            home / "Library/Application Support/Floorp",
+            *([] if not appdata else [appdata / "Floorp"]),
+        ],
+    }
+    if browser:
+        key = browser.lower()
+        if key not in by_browser:
+            raise AuthError(f"unsupported browser '{browser}'. Supported: {', '.join(by_browser)}.")
+        roots = by_browser[key]
+    else:
+        roots = [p for paths in by_browser.values() for p in paths]
+    seen, out = set(), []
+    for p in roots:
+        if p not in seen and p.is_dir():
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def _gecko_profiles(root: Path) -> list[Path]:
+    ini = root / "profiles.ini"
     profiles = []
     if ini.exists():
         cp = configparser.ConfigParser()
@@ -85,14 +176,14 @@ def _zen_profiles() -> list[Path]:
         for sec in cp.sections():
             path = cp[sec].get("Path")
             if path:
-                p = ZEN_DIR / path if cp[sec].get("IsRelative", "1") == "1" else Path(path)
+                p = root / path if cp[sec].get("IsRelative", "1") == "1" else Path(path)
                 profiles.append(p)
-    profiles += [p for p in ZEN_DIR.glob("*") if p.is_dir() and p not in profiles]
+    profiles += [p for p in root.glob("*") if p.is_dir() and p not in profiles]
     return profiles
 
 
 def _read_local_storage(db_path: Path, key: str) -> str | None:
-    # Copy first: Zen holds the database open while it runs.
+    # Copy first: the browser holds the database open while it runs.
     with tempfile.TemporaryDirectory() as tmp:
         for f in db_path.parent.glob(db_path.name + "*"):
             shutil.copy2(f, tmp)
@@ -111,21 +202,63 @@ def _read_local_storage(db_path: Path, key: str) -> str | None:
     return value.decode() if isinstance(value, bytes) else value
 
 
-def import_from_zen() -> Session:
+def _extract_auth_from_persist(raw: str) -> dict:
+    text = raw.strip()
+    if not text:
+        raise AuthError("empty session input.")
+    if text.startswith("U2FsdGVkX1"):
+        dec = _cryptojs_decrypt(text)
+        return dec.get("res", dec) if isinstance(dec, dict) else {}
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise AuthError(f"could not parse pasted session JSON: {e}") from e
+    if isinstance(parsed, str):
+        return _extract_auth_from_persist(parsed)
+    if not isinstance(parsed, dict):
+        raise AuthError("unexpected session format.")
+    if "token" in parsed and "activeRole" in parsed:
+        return parsed
+    if "res" in parsed and isinstance(parsed["res"], dict):
+        return parsed["res"]
+    auth_field = parsed.get("auth")
+    if not auth_field:
+        raise AuthError("pasted data has no 'auth' field. Copy `localStorage.getItem('persist:lms')` on lms.binus.ac.id.")
+    if isinstance(auth_field, str):
+        try:
+            inner = json.loads(auth_field)
+        except json.JSONDecodeError:
+            inner = auth_field
+        if isinstance(inner, str):
+            dec = _cryptojs_decrypt(inner)
+            return dec.get("res", dec) if isinstance(dec, dict) else {}
+        if isinstance(inner, dict):
+            return inner.get("res", inner)
+    if isinstance(auth_field, dict):
+        return auth_field.get("res", auth_field)
+    raise AuthError("could not extract auth payload from persist:lms.")
+
+
+def import_from_browser(browser: str | None = None) -> Session:
     candidates = []
-    for prof in _zen_profiles():
-        db = prof / "storage" / "default" / LMS_ORIGIN / "ls" / "data.sqlite"
-        if db.exists():
-            candidates.append(db)
+    for root in _browser_roots(browser):
+        for prof in _gecko_profiles(root):
+            db = prof / "storage" / "default" / LMS_ORIGIN / "ls" / "data.sqlite"
+            if db.exists():
+                candidates.append(db)
+    target = browser or "Zen/Firefox"
     if not candidates:
-        raise AuthError("no BinusMaya LMS data in any Zen profile. Open lms.binus.ac.id in Zen and sign in.")
+        raise AuthError(
+            f"no BinusMaya LMS data found in {target}. "
+            "Sign in at lms.binus.ac.id first, or run `bm login` to sign in directly."
+        )
     best = None
     for db in candidates:
         try:
             raw = _read_local_storage(db, "persist:lms")
             if not raw:
                 continue
-            auth = _cryptojs_decrypt(json.loads(json.loads(raw)["auth"]))["res"]
+            auth = _extract_auth_from_persist(raw)
             if not auth or not auth.get("token"):
                 continue
             if best is None or jwt_exp(auth["refreshToken"]) > jwt_exp(best["refreshToken"]):
@@ -133,23 +266,155 @@ def import_from_zen() -> Session:
         except Exception:
             continue
     if best is None:
-        raise AuthError("no signed-in BinusMaya session in Zen. Open lms.binus.ac.id in Zen and sign in.")
-    role = best["activeRole"]
-    return Session(
-        token=best["token"],
-        refresh_token=best["refreshToken"],
-        role_org_id=best["activeRoleOrganizationId"],
-        academic_career=role["academicCareer"],
-        institution=role["institution"],
-        role_name=role["name"],
-        role_id=role["roleId"],
-        name=best.get("name", ""),
-        person_code=best.get("personCode", ""),
-        user_id=best.get("id", ""),
+        raise AuthError(
+            f"no signed-in BinusMaya session found in {target}. "
+            "Sign in at lms.binus.ac.id first, or run `bm login` to sign in directly."
+        )
+    return _finalize_session(_session_from_auth_dict(best))
+
+
+def import_from_zen() -> Session:
+    return import_from_browser("zen")
+
+
+def import_from_paste(raw: str) -> Session:
+    auth = _extract_auth_from_persist(raw)
+    return _finalize_session(_session_from_auth_dict(auth))
+
+
+def _pick_role(
+    roles: list[dict],
+    *,
+    role_filter: str | None = None,
+    career_filter: str | None = None,
+    choose: Callable[[list[dict]], dict] | None = None,
+) -> dict:
+    if not roles:
+        raise AuthError("your BinusMaya profile has no roles assigned.")
+    filtered = roles
+    if role_filter:
+        q = role_filter.lower()
+        filtered = [r for r in filtered if q in (r.get("name") or "").lower()]
+    if career_filter:
+        q = career_filter.lower()
+        filtered = [r for r in filtered if q == (r.get("academicCareer") or "").lower()]
+    if not filtered:
+        avail = ", ".join(f"{r.get('name')} ({r.get('academicCareer')} {r.get('institution')})" for r in roles)
+        raise AuthError(f"no role matched filters. Available roles: {avail}")
+    if len(filtered) == 1:
+        return filtered[0]
+    if choose is not None:
+        return choose(filtered)
+    # Default: prefer primary Student role, then any primary role, then any Student role, then first.
+    for pred in (
+        lambda r: r.get("isPrimary") and (r.get("name") or "").lower() == "student",
+        lambda r: bool(r.get("isPrimary")),
+        lambda r: (r.get("name") or "").lower() == "student",
+    ):
+        for r in filtered:
+            if pred(r):
+                return r
+    return filtered[0]
+
+
+def login_device_code(
+    *,
+    on_code: Callable[[str, str, int], None],
+    role_filter: str | None = None,
+    career_filter: str | None = None,
+    choose_role: Callable[[list[dict]], dict] | None = None,
+) -> Session:
+    with httpx.Client(timeout=30) as http:
+        dc_res = http.post(
+            f"{AZURE_AUTHORITY}/devicecode",
+            data={"client_id": AZURE_CLIENT_ID, "scope": "User.Read openid profile"},
+        )
+        if dc_res.status_code != 200:
+            raise AuthError(f"Microsoft sign-in could not start ({dc_res.status_code}): {dc_res.text[:200]}")
+        dc = dc_res.json()
+        user_code = dc["user_code"]
+        verify_uri = dc.get("verification_uri") or "https://microsoft.com/devicelogin"
+        interval = max(int(dc.get("interval") or 5), 2)
+        expires_in = int(dc.get("expires_in") or 900)
+        deadline = time.monotonic() + expires_in
+
+        on_code(verify_uri, user_code, expires_in)
+
+        azure_token = None
+        while time.monotonic() < deadline:
+            time.sleep(interval)
+            tok_res = http.post(
+                f"{AZURE_AUTHORITY}/token",
+                data={
+                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                    "client_id": AZURE_CLIENT_ID,
+                    "device_code": dc["device_code"],
+                },
+            )
+            data = tok_res.json()
+            if tok_res.status_code == 200 and data.get("access_token"):
+                azure_token = data["access_token"]
+                break
+            err = data.get("error")
+            if err == "authorization_pending":
+                continue
+            if err == "slow_down":
+                interval += 5
+                continue
+            if err == "authorization_declined":
+                raise AuthError("sign-in was declined.")
+            if err == "expired_token":
+                raise AuthError("login code expired. Run `bm login` to try again.")
+            desc = data.get("error_description") or err or tok_res.text[:200]
+            raise AuthError(f"Microsoft sign-in failed: {desc}")
+
+        if not azure_token:
+            raise AuthError("login timed out. Run `bm login` to try again.")
+
+        bm_res = http.post(
+            f"{IDENTITY}/AccessAndRefreshToken/AzureAD",
+            params={"subscription-key": SUBSCRIPTION_KEY},
+            json={"accessToken": azure_token, "refreshToken": ""},
+        )
+        if bm_res.status_code != 200:
+            raise AuthError(f"BinusMaya rejected the Microsoft login ({bm_res.status_code}): {bm_res.text[:200]}")
+        bm_data = bm_res.json()
+        bm_token = bm_data.get("accessToken")
+        bm_refresh = bm_data.get("refreshToken")
+        if not bm_token or not bm_refresh:
+            raise AuthError("BinusMaya login returned no tokens.")
+
+        prof_res = http.get(
+            f"{PROFILE}/UserProfile",
+            headers={"Authorization": f"Bearer {bm_token}"},
+        )
+        if prof_res.status_code != 200:
+            raise AuthError(f"could not load BinusMaya profile ({prof_res.status_code}): {prof_res.text[:200]}")
+        profile = prof_res.json()
+
+    roles = [role for cat in (profile.get("roleCategories") or []) for role in (cat.get("roles") or [])]
+    active = _pick_role(roles, role_filter=role_filter, career_filter=career_filter, choose=choose_role)
+    claims = jwt_claims(bm_token)
+    session = Session(
+        token=bm_token,
+        refresh_token=bm_refresh,
+        role_org_id=active["roleOrganizationId"],
+        academic_career=active["academicCareer"],
+        institution=active["institution"],
+        role_name=active["name"],
+        role_id=active["roleId"],
+        name=profile.get("fullName") or claims.get(CLAIM_NAME, ""),
+        person_code=profile.get("personCode", ""),
+        user_id=profile.get("userId") or claims.get(CLAIM_ID, ""),
+        email=profile.get("email") or bm_data.get("originalLoginEmail") or claims.get(CLAIM_EMAIL, ""),
     )
+    return _finalize_session(session)
 
 
 def _save(s: Session) -> None:
+    prev = _load()
+    if prev and (prev.user_id != s.user_id or prev.role_org_id != s.role_org_id):
+        refs.clear()
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     tmp = SESSION_FILE.with_suffix(".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -160,9 +425,34 @@ def _save(s: Session) -> None:
 
 def _load() -> Session | None:
     try:
-        return Session(**json.loads(SESSION_FILE.read_text()))
+        raw = json.loads(SESSION_FILE.read_text())
+        allowed = {f.name for f in fields(Session)}
+        s = Session(**{k: v for k, v in raw.items() if k in allowed})
+        if not s.email:
+            s.email = jwt_claims(s.token).get(CLAIM_EMAIL, "")
+        return s
     except Exception:
         return None
+
+
+def _finalize_session(s: Session) -> Session:
+    now = time.time()
+    if jwt_exp(s.token) - now > 300:
+        _save(s)
+        return s
+    if jwt_exp(s.refresh_token) - now > 60:
+        return refresh(s)
+    raise AuthError("imported session is already expired. Sign in again with `bm login`.")
+
+
+def logout() -> bool:
+    had_session = SESSION_FILE.exists()
+    try:
+        SESSION_FILE.unlink()
+    except FileNotFoundError:
+        pass
+    refs.clear()
+    return had_session
 
 
 def refresh(s: Session) -> Session:
@@ -173,32 +463,23 @@ def refresh(s: Session) -> Session:
         timeout=30,
     )
     if r.status_code != 200:
-        raise AuthError(f"token refresh failed ({r.status_code})")
+        raise AuthError(f"token refresh failed ({r.status_code}). Run `bm login` to sign in again.")
     data = r.json()
     s.token, s.refresh_token = data["accessToken"], data["refreshToken"]
     _save(s)
     return s
 
 
-def get_session(force_import: bool = False) -> Session:
+def get_session() -> Session:
     now = time.time()
-    cached = None if force_import else _load()
-    try:
-        zen = import_from_zen()
-    except AuthError:
-        zen = None
-    # Prefer whichever source holds the newer access token.
-    pool = [x for x in (cached, zen) if x]
-    if not pool:
-        raise AuthError("no session. Sign in to lms.binus.ac.id in Zen, then run `bm login`.")
-    s = max(pool, key=lambda x: jwt_exp(x.token))
-    if (not s.person_code or not s.user_id) and zen:
-        s.person_code, s.user_id = zen.person_code, zen.user_id
-        cached = None
+    s = _load()
+    if not s:
+        raise AuthError(
+            "not signed in. Run `bm login` to sign in "
+            "(or `bm login --from-browser` to import from Zen/Firefox)."
+        )
     if jwt_exp(s.token) - now > 300:
-        if s is not cached:
-            _save(s)
         return s
     if jwt_exp(s.refresh_token) - now > 60:
         return refresh(s)
-    raise AuthError("session expired. Open lms.binus.ac.id in Zen and sign in again.")
+    raise AuthError("session expired. Run `bm login` to sign in again.")

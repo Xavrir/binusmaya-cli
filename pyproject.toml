@@ -1,7 +1,7 @@
 [project]
 name = "binusmaya-cli"
 version = "0.1.0"
-description = "Read-only command line client for BinusMaya (schedule, to-do, classes)"
+description = "Command line client for BinusMaya (schedule, tasks, courses, grades, assessments, forums)"
 requires-python = ">=3.11"
 dependencies = ["httpx>=0.27", "pycryptodome>=3.20", "cramjam>=2.8"]
 

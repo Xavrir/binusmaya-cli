@@ -1,8 +1,13 @@
 # bm: BinusMaya CLI
 
-Command line client for BinusMaya. It reuses the session from the Zen browser, so there is no separate login.
+Command line client for BinusMaya. Sign in once with `bm login` (Microsoft SSO device code — works in any browser, OS, or terminal), or import an existing Zen/Firefox session with `bm login --from-browser`.
 
 ```
+bm login              # sign in with BINUS Microsoft SSO (device code)
+bm login --status     # show current user and token lifetimes
+bm login --from-browser [zen|firefox|librewolf|floorp]
+bm login --paste      # import persist:lms pasted from browser DevTools
+bm logout             # clear cached session and refs
 bm                    # today's classes
 bm tomorrow | bm day fri | bm day 2026-12-01
 bm week [start] [--days N]
@@ -23,8 +28,9 @@ bm assessment a1                      # instructions, your answer, attempts and 
 bm forum COURSE [--session N]         # threads of the active forum session, refs t1, t2...
 bm thread t1                          # thread text and comments, refs c1, c2...
 bm periods
-bm login              # re-import the session from Zen and show token lifetimes
-bm --json <cmd>       # raw API data
+bm <cmd> --json       # raw API data (also works before the subcommand)
+bm <cmd> --no-color   # disable ANSI colors (also respects NO_COLOR)
+bm --version
 ```
 
 ## Write commands
@@ -33,7 +39,7 @@ They show exactly what they will do and ask `Proceed? [y/N]`. `--dry-run` sends 
 
 ```
 bm submit a1 --file report.pdf [--file more.zip] [--text "..." | --text-file answer.md]
-bm draft a1 --text "..."              # save without submitting
+bm draft a1 --text "..."              # save without submitting (--text-file - reads stdin)
 bm unattach a1 report                 # remove an uploaded file from the current answer
 bm comment t1 --text "..." [--file x] # comment in a thread
 bm reply c3 --text "..."              # reply to a comment
@@ -46,9 +52,10 @@ Refs (`a1`, `t1`, `c1`) live in `~/.cache/bm/refs.json` and change each time you
 
 ## How it works
 
-- Session: reads `persist:lms` from Zen's local storage for `lms.binus.ac.id` (snappy-compressed, encrypted by redux-persist with the passphrase from the public LMS bundle). It caches the session in `~/.config/bm/session.json` (mode 600).
-- The access token lasts about 24 h and the refresh token 7 days. The CLI uses whichever source (cache or Zen) has the newer token, and refreshes through `identity/AccessAndRefreshToken/Refresh` when needed.
-- If both are expired, open lms.binus.ac.id in Zen, sign in, and run `bm login`.
+- `bm login`: uses Microsoft Entra ID OAuth 2.0 device code flow (`https://microsoft.com/devicelogin`), exchanges the Azure AD token at `identity/AccessAndRefreshToken/AzureAD`, fetches your role via `profile/UserProfile`, and caches the session in `~/.config/bm/session.json` (mode `600`).
+- `bm login --from-browser`: reads `persist:lms` from Zen/Firefox/LibreWolf/Floorp local storage for `lms.binus.ac.id` (snappy-compressed, encrypted by redux-persist with the passphrase from the public LMS bundle). `bm login --paste` accepts the same `persist:lms` value pasted from any browser's DevTools.
+- `bm logout`: deletes `~/.config/bm/session.json` and `~/.cache/bm/refs.json`.
+- The access token lasts about 24 h and the refresh token 7 days. The CLI refreshes automatically through `identity/AccessAndRefreshToken/Refresh` when needed. If both expire, run `bm login`.
 
 ## Endpoints used
 

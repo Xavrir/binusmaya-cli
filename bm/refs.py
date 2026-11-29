@@ -31,3 +31,10 @@ def get(name: str, prefix: str) -> dict:
         what = {"a": "bm assessments", "t": "bm forum COURSE", "c": "bm thread REF"}[prefix]
         raise SystemExit(f"bm: unknown ref '{name}'. Run `{what}` first to get refs like {prefix}1.")
     return item
+
+
+def clear() -> None:
+    try:
+        CACHE.unlink()
+    except FileNotFoundError:
+        pass

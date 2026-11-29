@@ -41,7 +41,7 @@ class Api:
                 refreshed = True
                 continue
             if r.status_code == 401:
-                raise AuthError("BinusMaya rejected the session. Sign in again in Zen.")
+                raise AuthError("BinusMaya rejected the session. Run `bm login` to sign in again.")
             # The forum's Cosmos DB throttles with a 400 that wraps a 429 and says no changes were made.
             if (r.status_code == 429 or "TooManyRequests" in r.text[:300]) and attempt < 3:
                 time.sleep(2 * (attempt + 1))

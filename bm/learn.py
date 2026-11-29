@@ -1,11 +1,10 @@
 import html
 import re
 import sys
-from datetime import datetime
 from pathlib import Path
 
 from . import refs
-from .cli import c, dt, match_classes, strip_html, utc_to_local
+from .cli import c, dt, match_classes, now_wib, strip_html
 
 EMPTY_DATE = "0001-01-01"
 CATEGORIES = {
@@ -35,8 +34,14 @@ def text_to_html(text: str) -> str:
 
 
 def read_text(args) -> str | None:
-    if getattr(args, "text_file", None):
-        return Path(args.text_file).read_text()
+    tf = getattr(args, "text_file", None)
+    if tf == "-":
+        return sys.stdin.read()
+    if tf:
+        p = Path(tf).expanduser()
+        if not p.is_file():
+            raise Refused(f"bm: text file not found: {p}")
+        return p.read_text()
     return getattr(args, "text", None)
 
 
@@ -49,13 +54,15 @@ def confirm(args, lines: list[str]) -> bool:
         return False
     if args.yes:
         return True
+    if getattr(args, "text_file", None) == "-":
+        raise Refused("bm: stdin was used for --text-file -; pass --yes to confirm, or --dry-run to preview.")
     if not sys.stdin.isatty():
         raise Refused("bm: not a terminal; pass --yes to confirm, or --dry-run to preview.")
     return input("Proceed? [y/N] ").strip().lower() in ("y", "yes")
 
 
 def assessment_line(ref: str, o: dict, item: dict) -> str:
-    now = datetime.now()
+    now = now_wib()
     due = dt(o["dateEnd"]) if o.get("dateEnd") and not o["dateEnd"].startswith(EMPTY_DATE) else None
     left = ""
     if due:
@@ -171,7 +178,7 @@ def _check_files(paths: list[Path], allowed: list[str]) -> list[str]:
 
 
 def _guard_answerable(o: dict) -> None:
-    now = datetime.now()
+    now = now_wib()
     if o.get("assessmentType") != "authentic" or (o.get("assessmentMode") or "").lower() != "individual":
         raise Refused(f"bm: only individual written/file assessments are supported (this one is {o.get('assessmentType')}/{o.get('assessmentMode')}). Use the website.")
     if o.get("hasTimeLimit") or o.get("isExam"):
@@ -374,41 +381,41 @@ def cmd_comment(api, args):
     print(c("1;32", "Done.") + " Check with `bm thread`.")
 
 
-def add_parsers(sub):
+def add_parsers(sub, parents=()):
     def write_flags(p):
         p.add_argument("--dry-run", action="store_true", help="show what would happen, send nothing")
         p.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
 
-    p = sub.add_parser("assessments", help="open assessments (refs a1, a2...); --course for all of a course")
+    p = sub.add_parser("assessments", parents=parents, help="open assessments (refs a1, a2...); --course for all of a course")
     p.add_argument("--course", help="course name or code")
     p.add_argument("--component", help="LEC or LAB")
     p.add_argument("--period", help="academic period code")
-    p = sub.add_parser("assessment", help="assessment detail: instructions, your answer, feedback")
+    p = sub.add_parser("assessment", parents=parents, help="assessment detail: instructions, your answer, feedback")
     p.add_argument("ref", help="ref from `bm assessments`, e.g. a1")
     for name, help_ in (("submit", "answer and SUBMIT an assessment"), ("draft", "save an answer without submitting")):
-        p = sub.add_parser(name, help=help_)
+        p = sub.add_parser(name, parents=parents, help=help_)
         p.add_argument("ref")
         p.add_argument("--text", help="answer text (URLs become links)")
-        p.add_argument("--text-file", help="read the answer text from a file")
+        p.add_argument("--text-file", help="read the answer text from a file (or - for stdin)")
         p.add_argument("--file", action="append", help="file to upload; repeat for more files")
         p.add_argument("--question", help="question number when there is more than one")
         write_flags(p)
-    p = sub.add_parser("unattach", help="remove an uploaded file from the current answer")
+    p = sub.add_parser("unattach", parents=parents, help="remove an uploaded file from the current answer")
     p.add_argument("ref")
     p.add_argument("name", help="part of the file name")
     write_flags(p)
-    p = sub.add_parser("forum", help="forum threads of the active session (refs t1, t2...)")
+    p = sub.add_parser("forum", parents=parents, help="forum threads of the active session (refs t1, t2...)")
     p.add_argument("course", help="course name or code")
     p.add_argument("--session", help="session number")
     p.add_argument("--component", help="LEC or LAB")
     p.add_argument("--period", help="academic period code")
-    p = sub.add_parser("thread", help="read a thread and its comments (refs c1, c2...)")
+    p = sub.add_parser("thread", parents=parents, help="read a thread and its comments (refs c1, c2...)")
     p.add_argument("ref", help="ref from `bm forum`, e.g. t1")
     for name, help_ in (("comment", "post a comment in a thread (ref t1)"), ("reply", "reply to a comment (ref c1)"), ("edit", "edit your own comment (ref c1)")):
-        p = sub.add_parser(name, help=help_)
+        p = sub.add_parser(name, parents=parents, help=help_)
         p.add_argument("ref")
         p.add_argument("--text")
-        p.add_argument("--text-file")
+        p.add_argument("--text-file", help="read text from a file (or - for stdin)")
         if name != "edit":
             p.add_argument("--file", help="attach one file")
         write_flags(p)
