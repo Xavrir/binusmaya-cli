@@ -145,6 +145,25 @@ class Api:
     def session_resources(self, session_id: str) -> dict:
         return self._call("GET", f"{COURSE}/ClassSession/Session/{session_id}/Resource/Student", params={"isWeb": "true"}) or {}
 
+    def resource_detail(self, session_id: str, resource_id: str) -> dict:
+        # The session listing carries stale signed blob URLs; this detail call signs a fresh one
+        # and, unlike the web viewer's follow-up POST, does not mark the resource as opened.
+        return self._call("GET", f"{COURSE}/ClassSession/{session_id}/Session/Resource/{resource_id}") or {}
+
+    def download(self, url: str, dest: Path) -> int:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part = dest.with_name(dest.name + ".part")
+        size = 0
+        with self.http.stream("GET", url, timeout=120) as r:
+            if r.status_code >= 400:
+                raise ApiError(f"download failed ({r.status_code}) for {dest.name}")
+            with open(part, "wb") as f:
+                for chunk in r.iter_bytes(BLOCK_SIZE):
+                    f.write(chunk)
+                    size += len(chunk)
+        part.replace(dest)
+        return size
+
     def notifications(self, limit: int, other: bool = False) -> list[dict]:
         out, token = [], None
         while len(out) < limit:

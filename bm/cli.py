@@ -8,6 +8,7 @@ import time
 import webbrowser
 from datetime import date, datetime, timedelta, timezone
 from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 
 import httpx
 
@@ -468,6 +469,82 @@ def cmd_attendance(api, args):
               f"{c('2', progress)}")
 
 
+BLOB_HOST = ".blob.core.windows.net"
+
+
+def _is_file(res: dict) -> bool:
+    return BLOB_HOST in (res.get("url") or "")
+
+
+def _safe_name(name: str) -> str:
+    return re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", name).strip(" .") or "untitled"
+
+
+def _file_name(res: dict) -> str:
+    name = (res.get("name") or "").strip()
+    ext = (res.get("type") or "").strip(" .")
+    if ext and not name.lower().endswith("." + ext.lower()):
+        name = f"{name}.{ext}"
+    return _safe_name(name)
+
+
+def _size(n: int) -> str:
+    for unit in ("B", "KB", "MB"):
+        if n < 1024:
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} GB"
+
+
+def _pick_sessions(sessions: list[dict], spec: str | None) -> list[dict]:
+    if not spec:
+        now = now_wib()
+        return [s for s in sessions if s.get("dateEnd") and utc_to_local(s["dateEnd"]) >= now][:1] or sessions[-1:]
+    if spec.strip().lower() == "all":
+        return sessions
+    want = set()
+    try:
+        for part in spec.split(","):
+            lo, _, hi = part.strip().partition("-")
+            want.update(range(int(lo), int(hi or lo) + 1))
+    except ValueError:
+        raise SystemExit(f"bm: bad --session '{spec}'. Use a number, a list or range like 3,5-7, or 'all'.")
+    return [s for s in sessions if int(s.get("classSessionNumber") or 0) in want]
+
+
+def _refresh_file_urls(api, details: list[dict]) -> None:
+    files = [res for r in details for res in r.get("resources") or [] if _is_file(res)]
+    fresh = api._map(lambda res: api.resource_detail(res["classSessionId"], res["id"]), files)
+    for res, d in zip(files, fresh):
+        if d.get("url"):
+            res["url"] = d["url"]
+
+
+def _download_session(api, r: dict, root: Path, log) -> tuple[int, int, int]:
+    course = _safe_name(f"{r.get('courseTitleEn')} {r.get('ssrComponent')} {r.get('classCode')}")
+    folder = root / course / _safe_name(f"S{int(r.get('sessionNumber') or 0):02d} {r.get('topic') or ''}")
+    saved = skipped = total = 0
+    links = []
+    for res in r.get("resources") or []:
+        if _is_file(res):
+            dest = folder / _file_name(res)
+            expect = int(res.get("contentLength") or 0)
+            if dest.exists() and expect and dest.stat().st_size == expect:
+                skipped += 1
+                log(f"    {c('2', 'have')}  {dest}")
+                continue
+            n = api.download(res["url"], dest)
+            saved, total = saved + 1, total + n
+            log(f"    {c('32', 'saved')} {dest}  {c('2', _size(n))}")
+        elif res.get("url"):
+            links.append(f"{(res.get('name') or '').strip()}\t{res['url']}")
+    if links:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "links.txt").write_text("\n".join(links) + "\n")
+        log(f"    {c('32', 'saved')} {folder / 'links.txt'}  {c('2', f'{len(links)} link(s)')}")
+    return saved, skipped, total
+
+
 def cmd_materials(api, args):
     hits = match_classes(api, args)
     out = []
@@ -480,40 +557,50 @@ def cmd_materials(api, args):
                 end = utc_to_local(s["dateEnd"]) if s.get("dateEnd") else None
                 print(f"  S{s.get('classSessionNumber'):<3} {end:%a %d %b}" if end else f"  S{s.get('classSessionNumber')}")
             continue
-        if args.session:
-            pick = [s for s in sessions if str(s.get("classSessionNumber")) == str(args.session)]
-        else:
-            now = now_wib()
-            pick = [s for s in sessions if s.get("dateEnd") and utc_to_local(s["dateEnd"]) >= now][:1] or sessions[-1:]
-        for s in pick:
-            r = api.session_resources(s["id"])
-            out.append(r)
-            if args.json:
-                continue
-            start = dt(r["dateStart"]) if r.get("dateStart") else None
-            end = dt(r["dateEnd"]) if r.get("dateEnd") else None
-            print(c("1;36", f"{r.get('courseTitleEn')}  {r.get('ssrComponent')} {r.get('classCode')}  Session {r.get('sessionNumber')}: {r.get('topic')}"))
-            when = f"{start:%a %d %b %H:%M}-{end:%H:%M}" if start and end else ""
-            print(f"  {when}  {r.get('deliveryModeDesc') or ''}  {r.get('roomDescription') or ''}".rstrip())
-            if r.get("joinUrl") and not r["joinUrl"].rstrip("/").endswith("zoom.us/join"):
-                print(f"  {c('33', 'join')} {r['joinUrl']}")
-            subs = [x for x in r.get("courseSubTopic") or [] if x]
-            if subs:
-                print(c("2", "  subtopics: " + "; ".join(str(x) for x in subs)))
-            tabs = {}
-            for res in r.get("resources") or []:
-                tabs.setdefault(res.get("tabName") or "Other", []).append(res)
-            for tab, items in tabs.items():
-                print(f"  {c('1', tab)}")
-                for res in items:
-                    label, color = PROGRESS.get(res.get("progressStatus"), (str(res.get("progressStatus")), "2"))
-                    due = res.get("dueDate") or ""
-                    due = f"  due {dt(due):%a %d %b %H:%M}" if due and not due.startswith("0001") else ""
-                    print(f"    {c('35', res.get('resourceType') or '')}  {res.get('name', '').strip()}  {c(color, label)}{due}")
-                    if res.get("url"):
-                        print(f"      {c('2', res['url'])}")
+        details = api._map(lambda s: api.session_resources(s["id"]), _pick_sessions(sessions, args.session))
+        _refresh_file_urls(api, details)
+        out += details
+    if args.list:
+        return None
+    if args.download:
+        root = Path(args.out).expanduser()
+        log = (lambda m: print(m, file=sys.stderr)) if args.json else print
+        saved = skipped = total = 0
+        for r in out:
+            log(c("1;36", f"{r.get('courseTitleEn')}  {r.get('ssrComponent')} {r.get('classCode')}  Session {r.get('sessionNumber')}: {r.get('topic')}"))
+            a, b, n = _download_session(api, r, root, log)
+            saved, skipped, total = saved + a, skipped + b, total + n
+        log(f"{saved} file(s) saved ({_size(total)}), {skipped} already up to date, in {root}")
     if args.json:
         return out
+    if args.download:
+        return None
+    for r in out:
+        start = dt(r["dateStart"]) if r.get("dateStart") else None
+        end = dt(r["dateEnd"]) if r.get("dateEnd") else None
+        print(c("1;36", f"{r.get('courseTitleEn')}  {r.get('ssrComponent')} {r.get('classCode')}  Session {r.get('sessionNumber')}: {r.get('topic')}"))
+        when = f"{start:%a %d %b %H:%M}-{end:%H:%M}" if start and end else ""
+        print(f"  {when}  {r.get('deliveryModeDesc') or ''}  {r.get('roomDescription') or ''}".rstrip())
+        if r.get("joinUrl") and not r["joinUrl"].rstrip("/").endswith("zoom.us/join"):
+            print(f"  {c('33', 'join')} {r['joinUrl']}")
+        subs = [x for x in r.get("courseSubTopic") or [] if x]
+        if subs:
+            print(c("2", "  subtopics: " + "; ".join(str(x) for x in subs)))
+        tabs = {}
+        for res in r.get("resources") or []:
+            tabs.setdefault(res.get("tabName") or "Other", []).append(res)
+        for tab, items in tabs.items():
+            print(f"  {c('1', tab)}")
+            for res in items:
+                label, color = PROGRESS.get(res.get("progressStatus"), (str(res.get("progressStatus")), "2"))
+                due = res.get("dueDate") or ""
+                due = f"  due {dt(due):%a %d %b %H:%M}" if due and not due.startswith("0001") else ""
+                size = f"  {c('2', (res.get('type') or 'file') + ', ' + _size(int(res['contentLength'])))}" if _is_file(res) and res.get("contentLength") else ""
+                print(f"    {c('35', res.get('resourceType') or '')}  {res.get('name', '').strip()}  {c(color, label)}{due}{size}")
+                if res.get("url"):
+                    print(f"      {c('2', res['url'])}")
+    if any(_is_file(res) for r in out for res in r.get("resources") or []):
+        print(c("2", "File links expire after a few hours. Add --download to save the files."))
 
 
 def strip_html(s: str) -> str:
@@ -628,9 +715,11 @@ def main(argv=None):
     p.add_argument("--period", help="academic period code (default: running)")
     p = sub.add_parser("materials", parents=[common], help="materials of the current or a chosen session")
     p.add_argument("course", help="course name or code")
-    p.add_argument("--session", help="session number (default: the next one)")
+    p.add_argument("--session", help="session number, list or range like 3,5-7, or 'all' (default: the next one)")
     p.add_argument("--component", help="LEC or LAB")
     p.add_argument("--list", action="store_true", help="list sessions with dates")
+    p.add_argument("--download", action="store_true", help="save the session files, and a links.txt of web links")
+    p.add_argument("--out", default="~/Downloads/bm", help="download folder (default: ~/Downloads/bm)")
     p.add_argument("--period", help="academic period code (default: running)")
     p = sub.add_parser("notifications", parents=[common], help="LMS notifications, newest first")
     p.add_argument("-n", "--limit", type=int, default=20)

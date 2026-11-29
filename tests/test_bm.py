@@ -427,5 +427,57 @@ class TestPastedLineOnTty(unittest.TestCase):
             os.close(slave)
 
 
+class TestMaterials(unittest.TestCase):
+    SESSIONS = [{"id": f"s{n}", "classSessionNumber": n, "dateEnd": None} for n in range(1, 9)]
+
+    def test_pick_sessions_spec(self):
+        nums = lambda spec: [s["classSessionNumber"] for s in cli._pick_sessions(self.SESSIONS, spec)]
+        self.assertEqual(nums("3"), [3])
+        self.assertEqual(nums("2,5-7"), [2, 5, 6, 7])
+        self.assertEqual(nums("all"), list(range(1, 9)))
+        with self.assertRaises(SystemExit):
+            cli._pick_sessions(self.SESSIONS, "x")
+
+    def test_file_name_adds_extension_and_strips_path_chars(self):
+        self.assertEqual(cli._file_name({"name": "LR: Parsing / SLR", "type": "pptx"}), "LR_ Parsing _ SLR.pptx")
+        self.assertEqual(cli._file_name({"name": "notes.PDF", "type": "pdf"}), "notes.PDF")
+
+    def test_download_uses_fresh_url_and_skips_existing(self):
+        blob = "https://st.blob.core.windows.net/r/a.pptx?sig=old"
+        detail = {
+            "courseTitleEn": "Compilers", "ssrComponent": "LEC", "classCode": "LF01",
+            "sessionNumber": 18, "topic": "SDD",
+            "resources": [
+                {"id": "r1", "classSessionId": "cs", "name": "Slides", "type": "pptx", "url": blob, "contentLength": 3},
+                {"id": "r2", "classSessionId": "cs", "name": "Ref", "url": "https://example.com/ref.pdf"},
+                {"id": "r3", "classSessionId": "cs", "name": "Forum", "url": None},
+            ],
+        }
+        api = mock.Mock()
+        api._map.side_effect = lambda fn, items: [fn(i) for i in items]
+        api.class_detail.return_value = {"sessions": [{"id": "cs", "classSessionNumber": 18}]}
+        api.session_resources.side_effect = lambda sid: json.loads(json.dumps(detail))
+        api.resource_detail.return_value = {"url": "https://st.blob.core.windows.net/r/a.pptx?sig=new"}
+
+        def fake_download(url, dest):
+            self.assertTrue(url.endswith("sig=new"))
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"abc")
+            return 3
+
+        api.download.side_effect = fake_download
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(cli, "match_classes", return_value=[{"classId": "c1"}]), \
+                mock.patch("builtins.print"):
+            args = Namespace(course="comp", session="18", list=False, download=True, out=tmp, json=False)
+            cli.cmd_materials(api, args)
+            folder = Path(tmp) / "Compilers LEC LF01" / "S18 SDD"
+            self.assertEqual((folder / "Slides.pptx").read_bytes(), b"abc")
+            self.assertEqual((folder / "links.txt").read_text(), "Ref\thttps://example.com/ref.pdf\n")
+            cli.cmd_materials(api, args)
+        self.assertEqual(api.download.call_count, 1)
+        api.resource_detail.assert_called_with("cs", "r1")
+
+
 if __name__ == "__main__":
     unittest.main()

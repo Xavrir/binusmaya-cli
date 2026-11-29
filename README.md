@@ -21,6 +21,7 @@ bm grades [--period 2520]   # score breakdown per course, with weighted progress
 bm exams [--upcoming]       # mid and final exam date, time, room, seat, attendance
 bm attendance [--course NAME [--component LEC|LAB]]   # absences vs limit; --course lists each session
 bm materials NAME [--session N | --list] [--component LEC|LAB]   # files, links, forum of the next session
+bm materials NAME --session 3,5-7|all --download [--out DIR]     # save files to ~/Downloads/bm/<course>/S<NN> <topic>/
 bm notifications [-n 20] [--unread] [--other]
 bm announcements [ID]       # list, or read one (does not mark it as read)
 bm assessments [--course NAME]        # open assessments, refs a1, a2...
@@ -71,7 +72,7 @@ Refs (`a1`, `t1`, `c1`) live in `~/.cache/bm/refs.json` and change each time you
 | exams | `POST apim-bm7-assessment-prod/func-bm7-assessment-prod/ExamPass/GetExamScheduleScoring` body `{binusianID: [..], academicPeriod, academicCareer, classNumber, examType: MID\|FIN}` |
 
 | attendance | `POST .../Attendance/Student/Class/FlexibleSsrComponents` body `{acadPeriod, ssrComponents}`; per session `GET .../SessionAttendance/Class/{id}/Student` |
-| materials | sessions from `GET .../ClassSession/Class/{id}/Student`, then `GET .../ClassSession/Session/{sessionId}/Resource/Student?isWeb=true` |
+| materials | sessions from `GET .../ClassSession/Class/{id}/Student`, then `GET .../ClassSession/Session/{sessionId}/Resource/Student?isWeb=true`, then `GET .../ClassSession/{sessionId}/Session/Resource/{id}` per file for a fresh signed link (does not mark it opened) |
 | notifications | `POST apim-bm7-prod-web/func-bm7-notification-prod/Notification/Get/version/V20220222` body `{continuationToken, senderAppId: "id.ac.binus.maya", isOther}`; `GET .../Notification/UnreadCounter/id.ac.binus.maya` |
 | announcements | `GET .../Announcements/PageSize/{n}/PageNumber/1`; detail `GET .../Announcements/NoRead/{id}` |
 
