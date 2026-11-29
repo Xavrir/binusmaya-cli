@@ -8,6 +8,8 @@ from .session import AuthError, Session, refresh
 SCHEDULE = "https://func-bm7-schedule-prod.azurewebsites.net/api"
 COURSE = "https://apim-bm7-prod-web.azure-api.net/func-bm7-course-prod"
 ASSESSMENT = "https://apim-bm7-assessment-prod.azure-api.net/func-bm7-assessment-prod"
+NOTIFICATION = "https://apim-bm7-prod-web.azure-api.net/func-bm7-notification-prod"
+LMS_APP_ID = "id.ac.binus.maya"
 
 
 class Api:
@@ -91,3 +93,38 @@ class Api:
         }
         rows = self._call("POST", f"{ASSESSMENT}/ExamPass/GetExamScheduleScoring", json=body) or []
         return rows[0] if rows else {}
+
+    def attendance_summary(self, period: str) -> list[dict]:
+        comps = self._call("GET", f"{COURSE}/Course/Period/{period}/ClassComponentList/Student") or []
+        body = {"acadPeriod": period, "ssrComponents": comps}
+        return self._call("POST", f"{COURSE}/Attendance/Student/Class/FlexibleSsrComponents", json=body) or []
+
+    def session_attendance(self, class_id: str) -> dict:
+        return self._call("GET", f"{COURSE}/SessionAttendance/Class/{class_id}/Student") or {}
+
+    def class_detail(self, class_id: str) -> dict:
+        return self._call("GET", f"{COURSE}/ClassSession/Class/{class_id}/Student") or {}
+
+    def session_resources(self, session_id: str) -> dict:
+        return self._call("GET", f"{COURSE}/ClassSession/Session/{session_id}/Resource/Student", params={"isWeb": "true"}) or {}
+
+    def notifications(self, limit: int, other: bool = False) -> list[dict]:
+        out, token = [], None
+        while len(out) < limit:
+            body = {"continuationToken": token, "senderAppId": LMS_APP_ID, "isOther": other}
+            data = self._call("POST", f"{NOTIFICATION}/Notification/Get/version/V20220222", json=body) or {}
+            out += data.get("notifications") or []
+            token = data.get("continuationToken")
+            if not token or not data.get("notifications"):
+                break
+        return out[:limit]
+
+    def unread_counter(self) -> dict:
+        return self._call("GET", f"{NOTIFICATION}/Notification/UnreadCounter/{LMS_APP_ID}") or {}
+
+    def announcements(self, size: int = 50) -> list[dict]:
+        return (self._call("GET", f"{NOTIFICATION}/Announcements/PageSize/{size}/PageNumber/1") or {}).get("announcements") or []
+
+    def announcement(self, ann_id: str) -> dict:
+        # NoRead returns the detail without marking it as read.
+        return self._call("GET", f"{NOTIFICATION}/Announcements/NoRead/{ann_id}") or {}

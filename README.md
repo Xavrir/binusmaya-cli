@@ -14,6 +14,10 @@ bm tasks --type assessment|forum|document|link [--course NAME] [--attendance] [-
 bm courses [--period 2610]
 bm grades [--period 2520]   # score breakdown per course, with weighted progress
 bm exams [--upcoming]       # mid and final exam date, time, room, seat, attendance
+bm attendance [--course NAME [--component LEC|LAB]]   # absences vs limit; --course lists each session
+bm materials NAME [--session N | --list] [--component LEC|LAB]   # files, links, forum of the next session
+bm notifications [-n 20] [--unread] [--other]
+bm announcements [ID]       # list, or read one (does not mark it as read)
 bm periods
 bm login              # re-import the session from Zen and show token lifetimes
 bm --json <cmd>       # raw API data
@@ -37,6 +41,13 @@ bm --json <cmd>       # raw API data
 | courses | `GET .../Course/Period/{p}/ClassComponentList/Student`, then `.../Component/{comp}/LastUpdatedDate/Student` (class ids), then `.../ClassSession/Class/{id}/Student` |
 | grades | `POST .../Gradebook/GetGrade` body `{academicPeriod, crseId, binusianId}` (the path the LMS uses for RS1) |
 | exams | `POST apim-bm7-assessment-prod/func-bm7-assessment-prod/ExamPass/GetExamScheduleScoring` body `{binusianID: [..], academicPeriod, academicCareer, classNumber, examType: MID\|FIN}` |
+
+| attendance | `POST .../Attendance/Student/Class/FlexibleSsrComponents` body `{acadPeriod, ssrComponents}`; per session `GET .../SessionAttendance/Class/{id}/Student` |
+| materials | sessions from `GET .../ClassSession/Class/{id}/Student`, then `GET .../ClassSession/Session/{sessionId}/Resource/Student?isWeb=true` |
+| notifications | `POST apim-bm7-prod-web/func-bm7-notification-prod/Notification/Get/version/V20220222` body `{continuationToken, senderAppId: "id.ac.binus.maya", isOther}`; `GET .../Notification/UnreadCounter/id.ac.binus.maya` |
+| announcements | `GET .../Announcements/PageSize/{n}/PageNumber/1`; detail `GET .../Announcements/NoRead/{id}` |
+
+Codes inferred from live data: session `isAttend` 1 = present, 2 = absent, 0 = not yet held; resource `progressStatus` 2 = done, 1 = opened, 0 = not opened. Material and attachment URLs are signed blob links and can expire.
 
 `binusianId` is the person code (`BN...`) from the stored session. In exam rows, `examShift` is the end time.
 

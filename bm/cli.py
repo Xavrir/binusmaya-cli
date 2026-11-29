@@ -1,9 +1,10 @@
 import argparse
+import html
 import json
 import re
 import sys
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import httpx
 
@@ -264,6 +265,156 @@ def cmd_exams(api, args):
         print(c("31", w))
 
 
+ATTEND = {1: ("present", "32"), 2: ("absent", "31")}
+PROGRESS = {2: ("done", "32"), 1: ("opened", "33"), 0: ("not opened", "2")}
+
+
+def utc_to_local(s: str) -> datetime:
+    return datetime.fromisoformat(s[:19]).replace(tzinfo=timezone.utc).astimezone().replace(tzinfo=None)
+
+
+def match_classes(api, args) -> list[dict]:
+    classes = api.classes(getattr(args, "period", None) or api.running_period())
+    q = args.course.lower()
+    hits = [cl for cl in classes if q in (cl.get("courseTitleEn") or "").lower() or q in (cl.get("courseCode") or "").lower()]
+    if getattr(args, "component", None):
+        hits = [cl for cl in hits if cl.get("ssrComponent", "").lower() == args.component.lower()]
+    if not hits:
+        names = sorted({cl.get("courseTitleEn", "") for cl in classes})
+        raise SystemExit(f"bm: no course matches '{args.course}'. Courses: {', '.join(names)}")
+    return hits
+
+
+def cmd_attendance(api, args):
+    if args.course:
+        hits = match_classes(api, args)
+        data = api._map(lambda cl: api.session_attendance(cl["classId"]), hits)
+        if args.json:
+            return data
+        now = datetime.now()
+        for cl, d in zip(hits, data):
+            print(c("1", f"{cl.get('courseTitleEn')}  {cl.get('ssrComponent')} {cl.get('classCode')}") +
+                  f"  present {d.get('totalPresent')}/{d.get('totalSessionDone')}, max absent {d.get('totalMaxAbsent')}")
+            for s in d.get("sessions") or []:
+                start = dt(s["startDate"])
+                if start > now:
+                    label, color = "upcoming", "2"
+                else:
+                    label, color = ATTEND.get(s.get("isAttend"), (f"status {s.get('isAttend')}", "33"))
+                if s.get("dispensation"):
+                    label += ", dispensation"
+                rules = ", ".join(f"{r['indicatorName']} {'ok' if r.get('isMet') else 'missing'}" for r in s.get("rulesIndicators") or [])
+                print(f"  S{s.get('classSessionNumber'):<3} {start:%a %d %b %H:%M}  {c(color, label):<20}  {c('2', rules)}")
+        return
+    items = api.attendance_summary(args.period or api.running_period())
+    if args.json:
+        return items
+    for a in sorted(items, key=lambda a: (a.get("courseTitleEn") or "", a.get("ssrComponent") or "")):
+        absent, mx = a.get("totalAbsent", 0), a.get("maxAbsence", 0)
+        if a.get("noMaxAbsence"):
+            left = c("2", "no absence limit")
+        else:
+            n = mx - absent
+            color = "31" if n <= 0 else ("33" if n == 1 else "32")
+            left = c(color, f"{n} absence{'s' if n != 1 else ''} left" if n > 0 else "limit reached")
+        print(f"{c('1', a.get('courseTitleEn', ''))}  {c('2', a.get('ssrComponent', '') + ' ' + a.get('classCode', ''))}  "
+              f"present {a.get('totalPresent')}/{a.get('totalSessionDone')}  absent {absent}/{mx}  {left}  "
+              f"{c('2', f'session {a.get('totalSessionDone')} of {a.get('totalSession')}')}")
+
+
+def cmd_materials(api, args):
+    hits = match_classes(api, args)
+    out = []
+    for cl in hits:
+        sessions = api.class_detail(cl["classId"]).get("sessions") or []
+        sessions.sort(key=lambda s: int(s.get("classSessionNumber") or 0))
+        if args.list:
+            print(c("1", f"{cl.get('courseTitleEn')}  {cl.get('ssrComponent')} {cl.get('classCode')}"))
+            for s in sessions:
+                end = utc_to_local(s["dateEnd"]) if s.get("dateEnd") else None
+                print(f"  S{s.get('classSessionNumber'):<3} {end:%a %d %b}" if end else f"  S{s.get('classSessionNumber')}")
+            continue
+        if args.session:
+            pick = [s for s in sessions if str(s.get("classSessionNumber")) == str(args.session)]
+        else:
+            now = datetime.now()
+            pick = [s for s in sessions if s.get("dateEnd") and utc_to_local(s["dateEnd"]) >= now][:1] or sessions[-1:]
+        for s in pick:
+            r = api.session_resources(s["id"])
+            out.append(r)
+            if args.json:
+                continue
+            start = dt(r["dateStart"]) if r.get("dateStart") else None
+            end = dt(r["dateEnd"]) if r.get("dateEnd") else None
+            print(c("1;36", f"{r.get('courseTitleEn')}  {r.get('ssrComponent')} {r.get('classCode')}  Session {r.get('sessionNumber')}: {r.get('topic')}"))
+            when = f"{start:%a %d %b %H:%M}-{end:%H:%M}" if start and end else ""
+            print(f"  {when}  {r.get('deliveryModeDesc') or ''}  {r.get('roomDescription') or ''}".rstrip())
+            if r.get("joinUrl") and not r["joinUrl"].rstrip("/").endswith("zoom.us/join"):
+                print(f"  {c('33', 'join')} {r['joinUrl']}")
+            subs = [x for x in r.get("courseSubTopic") or [] if x]
+            if subs:
+                print(c("2", "  subtopics: " + "; ".join(str(x) for x in subs)))
+            tabs = {}
+            for res in r.get("resources") or []:
+                tabs.setdefault(res.get("tabName") or "Other", []).append(res)
+            for tab, items in tabs.items():
+                print(f"  {c('1', tab)}")
+                for res in items:
+                    label, color = PROGRESS.get(res.get("progressStatus"), (str(res.get("progressStatus")), "2"))
+                    due = res.get("dueDate") or ""
+                    due = f"  due {dt(due):%a %d %b %H:%M}" if due and not due.startswith("0001") else ""
+                    print(f"    {c('35', res.get('resourceType') or '')}  {res.get('name', '').strip()}  {c(color, label)}{due}")
+                    if res.get("url"):
+                        print(f"      {c('2', res['url'])}")
+    if args.json:
+        return out
+
+
+def strip_html(s: str) -> str:
+    s = re.sub(r"<br\s*/?>|</p>|</li>", "\n", s or "")
+    s = re.sub(r"<[^>]+>", "", s)
+    return html.unescape(re.sub(r"\n{3,}", "\n\n", s)).strip()
+
+
+def cmd_notifications(api, args):
+    items = api.notifications(args.limit, other=args.other)
+    if args.unread:
+        items = [n for n in items if not n.get("isRead")]
+    if args.json:
+        return {"unread": api.unread_counter(), "notifications": items}
+    counter = api.unread_counter()
+    print(c("2", f"{counter.get('appCounter', '?')} unread in LMS, {counter.get('otherCounter', '?')} from other apps"))
+    for n in items:
+        when = utc_to_local(n["createdDateUtc"]) if n.get("createdDateUtc") else None
+        dot = c("1;34", "*") if not n.get("isRead") else " "
+        text = (n.get("title") or n.get("message") or "").replace("*", "").strip()
+        app = n.get("senderAppName") or ""
+        print(f"{dot} {c('2', f'{when:%d %b %H:%M}' if when else '')}  {c('2', app) + '  ' if args.other else ''}{text}")
+
+
+def cmd_announcements(api, args):
+    if args.id:
+        a = api.announcement(args.id)
+        if args.json:
+            return a
+        print(c("1", a.get("title", "")))
+        print(c("2", f"{(a.get('startDate') or '')[:10]} to {(a.get('endDate') or '')[:10]}"))
+        print()
+        print(strip_html(a.get("content", "")))
+        for link in a.get("attachmentLinks") or []:
+            print(c("33", "attachment: ") + link)
+        return
+    items = api.announcements()
+    if args.json:
+        return items
+    if not items:
+        print(c("2", "No announcements."))
+    for a in items:
+        dot = c("1;34", "*") if not a.get("isRead") else " "
+        print(f"{dot} {c('2', (a.get('startDate') or '')[:10])}  {a.get('title', '')}")
+        print(f"    {c('2', 'id ' + a.get('id', '') + '  until ' + (a.get('endDate') or '')[:10])}")
+
+
 def cmd_periods(api, args):
     items = api.periods()
     if args.json:
@@ -304,6 +455,22 @@ def main(argv=None):
     p = sub.add_parser("exams", help="mid and final exam schedule")
     p.add_argument("--period", help="academic period code (default: running)")
     p.add_argument("--upcoming", action="store_true", help="hide past exams")
+    p = sub.add_parser("attendance", help="attendance per class; --course for each session")
+    p.add_argument("--course", help="course name or code (shows each session)")
+    p.add_argument("--component", help="LEC or LAB")
+    p.add_argument("--period", help="academic period code (default: running)")
+    p = sub.add_parser("materials", help="materials of the current or a chosen session")
+    p.add_argument("course", help="course name or code")
+    p.add_argument("--session", help="session number (default: the next one)")
+    p.add_argument("--component", help="LEC or LAB")
+    p.add_argument("--list", action="store_true", help="list sessions with dates")
+    p.add_argument("--period", help="academic period code (default: running)")
+    p = sub.add_parser("notifications", help="LMS notifications, newest first")
+    p.add_argument("-n", "--limit", type=int, default=20)
+    p.add_argument("--unread", action="store_true", help="only unread")
+    p.add_argument("--other", action="store_true", help="notifications from other BINUS apps")
+    p = sub.add_parser("announcements", help="campus announcements; pass an id to read one")
+    p.add_argument("id", nargs="?")
     sub.add_parser("periods", help="academic periods")
 
     args = ap.parse_args(argv)
@@ -311,6 +478,8 @@ def main(argv=None):
         "login": cmd_login, "today": cmd_day, "tomorrow": cmd_day, "day": cmd_day,
         "week": cmd_week, "month": cmd_month, "tasks": cmd_tasks, "next": cmd_next, "periods": cmd_periods,
         "courses": cmd_courses, "grades": cmd_grades, "exams": cmd_exams,
+        "attendance": cmd_attendance, "materials": cmd_materials,
+        "notifications": cmd_notifications, "announcements": cmd_announcements,
     }
     cmd = args.cmd or "today"
     if cmd == "today" and not hasattr(args, "day"):
