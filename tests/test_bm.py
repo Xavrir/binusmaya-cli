@@ -459,8 +459,9 @@ class TestMaterials(unittest.TestCase):
         api.session_resources.side_effect = lambda sid: json.loads(json.dumps(detail))
         api.resource_detail.return_value = {"url": "https://st.blob.core.windows.net/r/a.pptx?sig=new"}
 
-        def fake_download(url, dest):
+        def fake_download(url, dest, expect=0):
             self.assertTrue(url.endswith("sig=new"))
+            self.assertEqual(expect, 3)
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(b"abc")
             return 3
@@ -477,6 +478,240 @@ class TestMaterials(unittest.TestCase):
             cli.cmd_materials(api, args)
         self.assertEqual(api.download.call_count, 1)
         api.resource_detail.assert_called_with("cs", "r1")
+
+
+class TestReviewFixes(unittest.TestCase):
+    def test_fourth_attempt_401_refreshes_and_retries(self):
+        api_mod, api = _api()
+        replies = [
+            _Resp(429, "slow"),
+            _Resp(429, "slow"),
+            _Resp(429, "slow"),
+            _Resp(401, "expired"),
+            _Resp(200, '{"ok":true}'),
+        ]
+
+        def fake_refresh(s):
+            s.token = "tok-new"
+            return s
+
+        with mock.patch.object(api.http, "request", side_effect=replies) as req, \
+                mock.patch.object(api_mod, "refresh", side_effect=fake_refresh) as ref, \
+                mock.patch.object(api_mod.time, "sleep"):
+            self.assertEqual(api._call("POST", "https://x/update"), {"ok": True})
+        self.assertEqual(req.call_count, 5)
+        self.assertEqual(ref.call_count, 1)
+
+    def test_call_rejects_3xx_redirect(self):
+        api_mod, api = _api()
+        with mock.patch.object(api.http, "request", return_value=_Resp(302, "")):
+            with self.assertRaises(api_mod.ApiError):
+                api._call("POST", "https://x/comment")
+
+    def test_download_rejects_redirect_and_short_body_without_overwriting(self):
+        api_mod, api = _api()
+
+        class FakeStream:
+            def __init__(self, status, chunks):
+                self.status_code = status
+                self._chunks = chunks
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                pass
+
+            def iter_bytes(self, size):
+                yield from self._chunks
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "slides.pdf"
+            dest.write_bytes(b"existing-good")
+            with mock.patch.object(api.http, "stream", return_value=FakeStream(302, [b"login"])):
+                with self.assertRaises(api_mod.ApiError):
+                    api.download("https://st.blob.core.windows.net/a", dest, expect=5)
+            self.assertEqual(dest.read_bytes(), b"existing-good")
+            self.assertEqual(list(Path(tmp).iterdir()), [dest])
+
+            with mock.patch.object(api.http, "stream", return_value=FakeStream(200, [b"ab"])):
+                with self.assertRaises(api_mod.ApiError):
+                    api.download("https://st.blob.core.windows.net/a", dest, expect=5)
+            self.assertEqual(dest.read_bytes(), b"existing-good")
+            self.assertEqual(list(Path(tmp).iterdir()), [dest])
+
+    def test_put_blob_error_does_not_leak_sas_signature(self):
+        api_mod, api = _api()
+
+        class FakeBlobClient:
+            def __init__(self, *a, **kw):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                pass
+
+            def put(self, url, **kw):
+                return _Resp(403, "Forbidden")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "report.pdf"
+            f.write_bytes(b"data")
+            with mock.patch.object(api_mod.httpx, "Client", FakeBlobClient):
+                with self.assertRaises(api_mod.ApiError) as ctx:
+                    api._put_blob("https://st.blob.core.windows.net/c/b?sig=SECRET_TOKEN", f)
+            self.assertNotIn("SECRET_TOKEN", str(ctx.exception))
+            self.assertIn("403", str(ctx.exception))
+
+    def test_refresh_rejects_malformed_or_empty_tokens(self):
+        s = session.Session(
+            token="t1", refresh_token="r1", role_org_id="o", academic_career="RS1",
+            institution="BNS01", role_name="Student", role_id="1",
+        )
+        for bad in (_Resp(200, "<html>login</html>"), _Resp(200, "{}"), _Resp(200, '{"accessToken":"","refreshToken":"r2"}')):
+            with mock.patch.object(session.httpx, "post", return_value=bad):
+                with self.assertRaises(session.AuthError):
+                    session.refresh(s)
+        self.assertEqual((s.token, s.refresh_token), ("t1", "r1"))
+
+    def test_dt_handles_numeric_timezone_offsets(self):
+        d_utc = cli.dt("2026-12-01T02:20:00+00:00")
+        d_z = cli.dt("2026-12-01T02:20:00Z")
+        self.assertEqual(d_utc, d_z)
+        self.assertEqual((d_utc.hour, d_utc.minute), (9, 20))
+
+    def test_exams_upcoming_json_filters_past_rows(self):
+        api = mock.Mock()
+        api.running_period.return_value = "2610"
+        api.classes.return_value = [{"classId": "c1", "courseTitleEn": "NLP"}]
+        api._map.side_effect = lambda fn, items: [fn(i) for i in items]
+        api.exams.side_effect = [
+            {"eligibleStatus": 1, "listExam": [
+                {"startDate": "2026-01-01T09:00:00", "courseCode": "C1"},
+                {"startDate": "2026-12-25T09:00:00", "courseCode": "C1"},
+            ]},
+            {},
+        ]
+        fixed = datetime(2026, 12, 22, 10, 0, tzinfo=cli.WIB)
+        with mock.patch.object(cli, "now_wib", return_value=fixed):
+            out = cli.cmd_exams(api, Namespace(period=None, upcoming=True, json=True))
+        self.assertEqual([e["startDate"] for e in out[0]["listExam"]], ["2026-12-25T09:00:00"])
+
+    def test_materials_list_json_and_download_collisions(self):
+        api = mock.Mock()
+        api.class_detail.return_value = {"sessions": [{"id": "s1", "classSessionNumber": 1, "dateEnd": None}]}
+        with mock.patch.object(cli, "match_classes", return_value=[{"classId": "c1", "courseTitleEn": "NLP", "courseCode": "C1", "classCode": "LD01", "ssrComponent": "LEC"}]):
+            out = cli.cmd_materials(api, Namespace(course="nlp", session=None, list=True, download=False, out=".", json=True))
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["sessions"][0]["id"], "s1")
+
+        blob1 = "https://st.blob.core.windows.net/r/1.pdf"
+        blob2 = "https://st.blob.core.windows.net/r/2.pdf"
+        blob3 = "https://st.blob.core.windows.net/r/3.txt"
+        detail = {
+            "courseTitleEn": "NLP", "ssrComponent": "LEC", "classCode": "LD01",
+            "sessionNumber": 1, "topic": "Intro",
+            "resources": [
+                {"id": "r1", "name": "A/B", "type": "pdf", "url": blob1, "contentLength": 2},
+                {"id": "r2", "name": "A:B", "type": "pdf", "url": blob2, "contentLength": 2},
+                {"id": "r3", "name": "links.txt", "type": "txt", "url": blob3, "contentLength": 2},
+                {"id": "r4", "name": "Ref", "url": "https://example.com/ref"},
+            ],
+        }
+        written = []
+
+        def fake_dl(url, dest, expect=0):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"ok")
+            written.append(dest.name)
+            return 2
+
+        api.download.side_effect = fake_dl
+        with tempfile.TemporaryDirectory() as tmp:
+            cli._download_session(api, detail, Path(tmp), lambda m: None)
+            folder = Path(tmp) / "NLP LEC LD01" / "S01 Intro"
+            self.assertEqual(written, ["A_B.pdf", "A_B (2).pdf", "links (2).txt"])
+            self.assertEqual((folder / "links.txt").read_text(), "Ref\thttps://example.com/ref\n")
+
+    def test_refs_updated_on_json_and_empty_listings(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(refs, "CACHE", Path(tmp) / "refs.json"):
+            refs.save("a", [{"classId": "old", "cscId": "old"}])
+            api = mock.Mock()
+            api.todo.return_value = []
+            api._map.side_effect = lambda fn, items: [fn(i) for i in items]
+            out = learn.cmd_assessments(api, Namespace(course=None, json=True))
+            self.assertEqual(out, [])
+            with self.assertRaises(SystemExit):
+                refs.get("a1", "a")
+
+    def test_submit_draft_and_unattach_guards_and_json_dry_run(self):
+        now = cli.now_wib()
+        opening = {
+            "assessmentId": "aid", "versionId": "v1", "assessmentPersonalizedId": "pid",
+            "courseTitleEn": "NLP", "title": "HW1", "assessmentType": "authentic",
+            "assessmentMode": "Individual", "hasTimeLimit": False, "isExam": False,
+            "dateStart": (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S"),
+            "dateEnd": (now + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S"),
+            "isLateAllowed": False, "maxAttempt": 2, "totalAttemp": 0, "status": "In Progress",
+        }
+        questions = {
+            "questions": [
+                {"id": "q1", "no": 1, "fileToBeSubmitted": [], "answer": {"id": "ans1", "attachment": [{"fileName": "a.pdf", "contentAddress": "addr1"}]}},
+                {"id": "q2", "no": 2, "fileToBeSubmitted": [], "answer": None},
+            ]
+        }
+        api = mock.Mock()
+        api.open_assessment.return_value = opening
+        api.assessment_questions.return_value = questions
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(refs, "CACHE", Path(tmp) / "refs.json"):
+            refs.save("a", [{"classId": "c1", "cscId": "csc1"}])
+            # Empty draft refused
+            with self.assertRaises(learn.Refused):
+                learn.cmd_submit(api, Namespace(cmd="draft", ref="a1", text=None, text_file=None, file=None, question="1", dry_run=False, yes=True, json=False))
+            # Whitespace-only submit refused
+            with self.assertRaises(learn.Refused):
+                learn.cmd_submit(api, Namespace(cmd="submit", ref="a1", text="   \n ", text_file=None, file=None, question="1", dry_run=False, yes=True, json=False))
+            # Multi-question dry-run --json warns on stderr and returns structured dict
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with mock.patch("sys.stdout", out_buf), mock.patch("sys.stderr", err_buf):
+                res = learn.cmd_submit(api, Namespace(cmd="submit", ref="a1", text="hello", text_file=None, file=None, question="1", dry_run=True, yes=False, json=True))
+            self.assertEqual(out_buf.getvalue(), "")
+            self.assertIn("question(s) 2 have no saved answer yet", err_buf.getvalue())
+            self.assertEqual(res["executed"], False)
+            self.assertEqual(res["dryRun"], True)
+            # Empty unattach selector refused
+            with self.assertRaises(learn.Refused):
+                learn.cmd_unattach(api, Namespace(ref="a1", name="   ", dry_run=False, yes=True, json=False))
+            # Completed assessment unattach refused
+            api.open_assessment.return_value = {**opening, "status": "Completed"}
+            with self.assertRaises(learn.Refused):
+                learn.cmd_unattach(api, Namespace(ref="a1", name="a.pdf", dry_run=False, yes=True, json=False))
+
+    def test_text_and_text_file_are_mutually_exclusive(self):
+        with mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                cli.main(["submit", "a1", "--text", "a", "--text-file", "b.txt"])
+            self.assertEqual(ctx.exception.code, 2)
+
+    def test_thread_post_date_utc_converted_to_wib(self):
+        api = mock.Mock()
+        api.s = mock.Mock(user_id="u1")
+        api.forum_thread.return_value = {"threadTitle": "T", "threadContentText": "Body"}
+        api.forum_comments.return_value = [
+            {"id": "cm1", "authorFullName": "Alice", "postDate": None, "postDateUtc": "2026-02-02T11:55:10.0866329", "commentText": "Hi", "totalReply": 0}
+        ]
+        api._map.side_effect = lambda fn, items: [fn(i) for i in items]
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(refs, "CACHE", Path(tmp) / "refs.json"), \
+                mock.patch("sys.stdout", buf):
+            refs.save("t", [{"classId": "c1", "sessionId": "s1", "threadId": "t1", "course": "NLP", "sessionNumber": 1}])
+            learn.cmd_thread(api, Namespace(ref="t1", json=False))
+        self.assertIn("18:55", buf.getvalue())
 
 
 if __name__ == "__main__":

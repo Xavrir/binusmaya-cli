@@ -1,5 +1,6 @@
 import base64
 import json
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -38,9 +39,11 @@ class Api:
 
     def _call(self, method: str, url: str, headers: dict | None = None, **kw):
         refreshed = False
-        for attempt in range(4):
-            h = self.s.headers()
-            sent_token = self.s.token
+        throttles = 0
+        while True:
+            with self._refresh_lock:
+                h = self.s.headers()
+                sent_token = self.s.token
             if "files" in kw:
                 h.pop("Content-Type", None)
             h.update(headers or {})
@@ -53,10 +56,11 @@ class Api:
                 raise AuthError("BinusMaya rejected the session. Run `bm login` to sign in again.")
             # The forum's Cosmos DB throttles with a 400 that wraps a 429 and says no changes were made.
             throttled = r.status_code == 429 or (r.status_code == 400 and "TooManyRequests" in r.text[:300])
-            if throttled and attempt < 3:
-                time.sleep(2 * (attempt + 1))
+            if throttled and throttles < 3:
+                throttles += 1
+                time.sleep(2 * throttles)
                 continue
-            if r.status_code >= 400:
+            if not 200 <= r.status_code < 300:
                 raise ApiError(f"{r.status_code} {r.text[:300].strip()}")
             if not r.content:
                 return None
@@ -150,18 +154,28 @@ class Api:
         # and, unlike the web viewer's follow-up POST, does not mark the resource as opened.
         return self._call("GET", f"{COURSE}/ClassSession/{session_id}/Session/Resource/{resource_id}") or {}
 
-    def download(self, url: str, dest: Path) -> int:
+    def download(self, url: str, dest: Path, expect: int = 0) -> int:
         dest.parent.mkdir(parents=True, exist_ok=True)
-        part = dest.with_name(dest.name + ".part")
         size = 0
-        with self.http.stream("GET", url, timeout=120) as r:
-            if r.status_code >= 400:
-                raise ApiError(f"download failed ({r.status_code}) for {dest.name}")
-            with open(part, "wb") as f:
-                for chunk in r.iter_bytes(BLOCK_SIZE):
-                    f.write(chunk)
-                    size += len(chunk)
-        part.replace(dest)
+        part: Path | None = None
+        try:
+            with self.http.stream("GET", url, timeout=120) as r:
+                if not 200 <= r.status_code < 300:
+                    raise ApiError(f"download failed ({r.status_code}) for {dest.name}")
+                with tempfile.NamedTemporaryFile(
+                    dir=dest.parent, prefix=f".{dest.name}.", suffix=".part", delete=False
+                ) as f:
+                    part = Path(f.name)
+                    for chunk in r.iter_bytes(BLOCK_SIZE):
+                        f.write(chunk)
+                        size += len(chunk)
+            if expect and size != expect:
+                raise ApiError(f"download size mismatch for {dest.name} (got {size} bytes, expected {expect})")
+            part.replace(dest)
+            part = None
+        finally:
+            if part is not None:
+                part.unlink(missing_ok=True)
         return size
 
     def notifications(self, limit: int, other: bool = False) -> list[dict]:
@@ -245,7 +259,8 @@ class Api:
                 block_id = base64.b64encode(f"{stamp}{i:05d}".encode()).decode()
                 r = blob.put(f"{sas_url}&comp=block&blockid={block_id}", content=chunk,
                              headers={"x-ms-blob-type": "BlockBlob", "content-type": "application/octet-stream"})
-                r.raise_for_status()
+                if not 200 <= r.status_code < 300:
+                    raise ApiError(f"upload failed ({r.status_code}) for {path.name}")
                 ids.append(block_id)
                 i += 1
                 if progress:
@@ -255,7 +270,8 @@ class Api:
             body = '<?xml version="1.0" encoding="utf-8"?><BlockList>' + "".join(f"<Latest>{b}</Latest>" for b in ids) + "</BlockList>"
             r = blob.put(f"{sas_url}&comp=blocklist", content=body,
                          headers={"content-type": "text/plain", "x-ms-blob-content-type": "application/octet-stream"})
-            r.raise_for_status()
+            if not 200 <= r.status_code < 300:
+                raise ApiError(f"upload failed ({r.status_code}) for {path.name}")
 
     def save_answer(self, *, class_id, question_id, version_id, text_html: str):
         return self._call("POST", f"{ASSESSMENT}/Answer/Save/Individual", json={

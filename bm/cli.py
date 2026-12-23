@@ -48,10 +48,10 @@ def now_wib() -> datetime:
 
 
 def dt(s: str) -> datetime:
-    base = datetime.fromisoformat(s[:19])
-    if s.endswith("Z"):
-        return base.replace(tzinfo=timezone.utc).astimezone(WIB)
-    return base.replace(tzinfo=WIB)
+    parsed = datetime.fromisoformat(re.sub(r"\.\d+", "", s))
+    if parsed.tzinfo is not None:
+        return parsed.astimezone(WIB)
+    return parsed.replace(tzinfo=WIB)
 
 
 def parse_day(s: str) -> date:
@@ -375,7 +375,14 @@ def cmd_exams(api, args):
     classes = api.classes(args.period or api.running_period())
     jobs = [(cl, t) for cl in classes for t in ("MID", "FIN")]
     results = api._map(lambda j: (j[0], api.exams(*j)), jobs)
+    today = now_wib().date()
     if args.json:
+        if args.upcoming:
+            return [
+                {**r, "listExam": [e for e in r.get("listExam") or [] if e.get("startDate") and dt(e["startDate"]).date() >= today]}
+                if isinstance(r, dict) and r.get("listExam") else r
+                for _, r in results
+            ]
         return [r for _, r in results]
     rows, seen, warnings = [], set(), []
     for cl, r in results:
@@ -386,7 +393,6 @@ def cmd_exams(api, args):
             if key not in seen:
                 seen.add(key)
                 rows.append(e)
-    today = now_wib().date()
     rows.sort(key=lambda e: (e.get("startDate", ""), e.get("startTime", "")))
     if args.upcoming:
         rows = [e for e in rows if dt(e["startDate"]).date() >= today]
@@ -520,24 +526,42 @@ def _refresh_file_urls(api, details: list[dict]) -> None:
             res["url"] = d["url"]
 
 
+def _unique_name(name: str, used: set[str]) -> str:
+    if name.lower() not in used:
+        used.add(name.lower())
+        return name
+    stem, suffix = Path(name).stem, Path(name).suffix
+    i = 2
+    while True:
+        cand = f"{stem} ({i}){suffix}"
+        if cand.lower() not in used:
+            used.add(cand.lower())
+            return cand
+        i += 1
+
+
 def _download_session(api, r: dict, root: Path, log) -> tuple[int, int, int]:
     course = _safe_name(f"{r.get('courseTitleEn')} {r.get('ssrComponent')} {r.get('classCode')}")
     folder = root / course / _safe_name(f"S{int(r.get('sessionNumber') or 0):02d} {r.get('topic') or ''}")
     saved = skipped = total = 0
-    links = []
-    for res in r.get("resources") or []:
+    resources = r.get("resources") or []
+    links = [
+        f"{(res.get('name') or '').strip()}\t{res['url']}"
+        for res in resources
+        if not _is_file(res) and res.get("url")
+    ]
+    used: set[str] = {"links.txt"} if links else set()
+    for res in resources:
         if _is_file(res):
-            dest = folder / _file_name(res)
+            dest = folder / _unique_name(_file_name(res), used)
             expect = int(res.get("contentLength") or 0)
             if dest.exists() and expect and dest.stat().st_size == expect:
                 skipped += 1
                 log(f"    {c('2', 'have')}  {dest}")
                 continue
-            n = api.download(res["url"], dest)
+            n = api.download(res["url"], dest, expect=expect)
             saved, total = saved + 1, total + n
             log(f"    {c('32', 'saved')} {dest}  {c('2', _size(n))}")
-        elif res.get("url"):
-            links.append(f"{(res.get('name') or '').strip()}\t{res['url']}")
     if links:
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "links.txt").write_text("\n".join(links) + "\n")
@@ -548,10 +572,21 @@ def _download_session(api, r: dict, root: Path, log) -> tuple[int, int, int]:
 def cmd_materials(api, args):
     hits = match_classes(api, args)
     out = []
+    listed = []
     for cl in hits:
         sessions = api.class_detail(cl["classId"]).get("sessions") or []
         sessions.sort(key=lambda s: int(s.get("classSessionNumber") or 0))
         if args.list:
+            if args.json:
+                listed.append({
+                    "courseTitleEn": cl.get("courseTitleEn"),
+                    "courseCode": cl.get("courseCode"),
+                    "classCode": cl.get("classCode"),
+                    "ssrComponent": cl.get("ssrComponent"),
+                    "classId": cl.get("classId"),
+                    "sessions": sessions,
+                })
+                continue
             print(c("1", f"{cl.get('courseTitleEn')}  {cl.get('ssrComponent')} {cl.get('classCode')}"))
             for s in sessions:
                 end = utc_to_local(s["dateEnd"]) if s.get("dateEnd") else None
@@ -561,7 +596,7 @@ def cmd_materials(api, args):
         _refresh_file_urls(api, details)
         out += details
     if args.list:
-        return None
+        return listed if args.json else None
     if args.download:
         root = Path(args.out).expanduser()
         log = (lambda m: print(m, file=sys.stderr)) if args.json else print
@@ -762,8 +797,11 @@ def main(argv=None):
         print("\nbm: cancelled", file=sys.stderr)
         return 130
     if args.json and out is not None:
-        json.dump(out, sys.stdout, indent=2, ensure_ascii=False)
-        print()
+        try:
+            json.dump(out, sys.stdout, indent=2, ensure_ascii=False)
+            print()
+        except BrokenPipeError:
+            return 0
     return 0
 
 

@@ -34,7 +34,7 @@ CLAIM_EMAIL = "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddres
 
 LMS_ORIGIN = "https+++lms.binus.ac.id"
 
-CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "bm"
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "bm"
 SESSION_FILE = CONFIG_DIR / "session.json"
 
 
@@ -435,11 +435,15 @@ def _save(s: Session) -> None:
     if prev and (prev.user_id != s.user_id or prev.role_org_id != s.role_org_id):
         refs.clear()
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = SESSION_FILE.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(asdict(s), f)
-    tmp.replace(SESSION_FILE)
+    fd, tmp_name = tempfile.mkstemp(dir=CONFIG_DIR, prefix=".session.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(asdict(s), f)
+        tmp.replace(SESSION_FILE)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _load() -> Session | None:
@@ -483,8 +487,12 @@ def refresh(s: Session) -> Session:
     )
     if r.status_code != 200:
         raise AuthError(f"token refresh failed ({r.status_code}). Run `bm login` to sign in again.")
-    data = r.json()
-    s.token, s.refresh_token = data["accessToken"], data["refreshToken"]
+    data = _json(r, "token refresh")
+    access_token = data.get("accessToken") if isinstance(data, dict) else None
+    refresh_token = data.get("refreshToken") if isinstance(data, dict) else None
+    if not isinstance(access_token, str) or not access_token or not isinstance(refresh_token, str) or not refresh_token:
+        raise AuthError("token refresh returned invalid tokens. Run `bm login` to sign in again.")
+    s.token, s.refresh_token = access_token, refresh_token
     _save(s)
     return s
 

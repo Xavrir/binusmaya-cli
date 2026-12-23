@@ -46,11 +46,12 @@ def read_text(args) -> str | None:
 
 
 def confirm(args, lines: list[str]) -> bool:
-    print(c("1;33", "About to do this on BinusMaya:"))
+    stream = sys.stderr if getattr(args, "json", False) else sys.stdout
+    print(c("1;33", "About to do this on BinusMaya:"), file=stream)
     for line in lines:
-        print(f"  - {line}")
+        print(f"  - {line}", file=stream)
     if args.dry_run:
-        print(c("2", "Dry run: nothing was sent."))
+        print(c("2", "Dry run: nothing was sent."), file=stream)
         return False
     if args.yes:
         return True
@@ -58,7 +59,8 @@ def confirm(args, lines: list[str]) -> bool:
         raise Refused("bm: stdin was used for --text-file -; pass --yes to confirm, or --dry-run to preview.")
     if not sys.stdin.isatty():
         raise Refused("bm: not a terminal; pass --yes to confirm, or --dry-run to preview.")
-    return input("Proceed? [y/N] ").strip().lower() in ("y", "yes")
+    print("Proceed? [y/N] ", end="", file=stream, flush=True)
+    return input().strip().lower() in ("y", "yes")
 
 
 def assessment_line(ref: str, o: dict, item: dict) -> str:
@@ -92,12 +94,12 @@ def cmd_assessments(api, args):
                               "sessionNumber": res.get("classSessionNumber"), "name": t.get("text")})
     opened = api._map(lambda a: api.open_assessment(a["classId"], a["cscId"]), items)
     pairs = sorted(zip(items, opened), key=lambda p: p[1].get("dateEnd") or "")
+    names = refs.save("a", [{**a, "title": o.get("title"), "course": o.get("courseTitleEn")} for a, o in pairs])
     if args.json:
         return [o for _, o in pairs]
     if not pairs:
         print(c("2", "No open assessments. Use --course NAME to list all assessments of a course."))
         return
-    names = refs.save("a", [{**a, "title": o.get("title"), "course": o.get("courseTitleEn")} for a, o in pairs])
     for name, (a, o) in zip(names, pairs):
         print(assessment_line(name, o, a))
 
@@ -197,9 +199,11 @@ def cmd_submit(api, args):
     o = api.open_assessment(ref["classId"], ref["cscId"])
     _guard_answerable(o)
     text = read_text(args)
+    has_text = bool(text and text.strip())
     files = [Path(f).expanduser() for f in args.file or []]
-    if not draft and not text and not files:
-        raise Refused("bm: nothing to submit. Pass --text, --text-file or --file.")
+    if not has_text and not files:
+        verb = "save" if draft else "submit"
+        raise Refused(f"bm: nothing to {verb}. Pass --text, --text-file or --file.")
     q = api.assessment_questions(ref["classId"], o["assessmentId"], o["versionId"])
     questions = q.get("questions") or []
     if len(questions) != 1 and not args.question:
@@ -219,12 +223,19 @@ def cmd_submit(api, args):
             lines.append(c("33", f"a new attempt replaces your earlier one for scoring ({o.get('scoringMethod')})"))
     for f in files:
         lines.append(f"upload {f.name} ({f.stat().st_size / 1e6:.1f} MB)")
-    if text:
+    if has_text:
         preview = text.strip().replace("\n", " ")
         lines.append(f"save answer text: \"{preview[:120]}{'...' if len(preview) > 120 else ''}\"")
+    if not draft and len(questions) > 1:
+        unanswered = [x.get("no") for x in questions if int(x.get("no", 0)) != qn and not x.get("answer")]
+        if unanswered:
+            lines.append(c("1;31", f"warning: question(s) {', '.join(str(n) for n in unanswered)} have no saved answer yet; SUBMIT finalizes the whole assessment"))
     lines.append(c("1;31", "SUBMIT the attempt") if not draft else "save as draft only (not submitted)")
     lines += [c("33", n) for n in notes]
+    is_json = bool(getattr(args, "json", False))
     if not confirm(args, lines):
+        if is_json:
+            return {"action": args.cmd, "dryRun": bool(args.dry_run), "executed": False, "assessmentId": o.get("assessmentId"), "question": qn}
         return
 
     api.start_attempt(o["assessmentId"], o["assessmentPersonalizedId"])
@@ -237,37 +248,54 @@ def cmd_submit(api, args):
         q2 = api.assessment_questions(ref["classId"], o2["assessmentId"], version)
         question = next(x for x in q2.get("questions") or [] if int(x.get("no", 0)) == qn)
     answer_id = (question.get("answer") or {}).get("id") or ""
+    progress_stream = sys.stderr if is_json else sys.stdout
     for f in files:
         def progress(done, total, name=f.name):
-            print(f"\r  uploading {name}: {done * 100 // max(total, 1)}%", end="", flush=True)
+            print(f"\r  uploading {name}: {done * 100 // max(total, 1)}%", end="", file=progress_stream, flush=True)
         api.upload_answer_file(f, class_id=ref["classId"], assessment_id=o2["assessmentId"], question_id=question["id"],
                                version_id=version, answer_id=answer_id, progress=progress)
-        print()
-    if text:
+        print(file=progress_stream)
+    if has_text:
         api.save_answer(class_id=ref["classId"], question_id=question["id"], version_id=version, text_html=text_to_html(text))
     if not draft:
         api.submit_answer(class_id=ref["classId"], assessment_id=o2["assessmentId"], personalized_id=o2["assessmentPersonalizedId"])
     o3 = api.open_assessment(ref["classId"], ref["cscId"])
+    if is_json:
+        return {"action": args.cmd, "executed": True, "assessment": o3}
     print(c("1;32", "Done.") + f" Status now: {o3.get('status')}, attempts {o3.get('totalAttemp')}. Check with `bm assessment {args.ref}`.")
 
 
 def cmd_unattach(api, args):
+    if not args.name.strip():
+        raise Refused("bm: pass a non-empty file name to remove.")
     ref = refs.get(args.ref, "a")
     o = api.open_assessment(ref["classId"], ref["cscId"])
+    _guard_answerable(o)
+    if o.get("status") == "Completed":
+        raise Refused("bm: cannot remove attachments from a completed assessment.")
     q = api.assessment_questions(ref["classId"], o["assessmentId"], o["versionId"])
     matches = []
     for qq in q.get("questions") or []:
         for a in (qq.get("answer") or {}).get("attachment") or []:
+            if not isinstance(a, dict):
+                continue
             name = a.get("fileName") or a.get("name") or ""
             if args.name.lower() in name.lower():
                 matches.append((qq, a, name))
     if len(matches) != 1:
         raise Refused(f"bm: {len(matches)} attached files match '{args.name}'. Check `bm assessment {args.ref}`.")
     qq, a, name = matches[0]
+    if not a.get("contentAddress"):
+        raise Refused(f"bm: '{name}' has no removable attachment address.")
+    is_json = bool(getattr(args, "json", False))
     if not confirm(args, [f"{o.get('courseTitleEn')} / {o.get('title')}: remove {name} from the current answer (status '{o.get('status')}')"]):
+        if is_json:
+            return {"action": "unattach", "dryRun": bool(args.dry_run), "executed": False, "file": name}
         return
     api.delete_answer_file(class_id=ref["classId"], assessment_id=o["assessmentId"], personalized_id=o["assessmentPersonalizedId"],
-                           version_id=o["versionId"], question_id=qq["id"], content_address=a.get("contentAddress"))
+                           version_id=o["versionId"], question_id=qq["id"], content_address=a["contentAddress"])
+    if is_json:
+        return {"action": "unattach", "executed": True, "file": name}
     print(c("1;32", "Removed."))
 
 
@@ -291,13 +319,13 @@ def cmd_forum(api, args):
             data = api.forum_threads(cl["classId"], s["id"])
             for t in data.get("datas") or []:
                 rows.append((cl, s, info, t))
+    names = refs.save("t", [{"classId": cl["classId"], "sessionId": s["id"], "threadId": t["threadId"], "title": t.get("threadTitle"),
+                             "course": cl.get("courseTitleEn"), "sessionNumber": s.get("classSessionNumber")} for cl, s, _, t in rows])
     if args.json:
         return [t for *_, t in rows]
     if not rows:
         print(c("2", "No forum threads in the chosen session. Try --session N."))
         return
-    names = refs.save("t", [{"classId": cl["classId"], "sessionId": s["id"], "threadId": t["threadId"], "title": t.get("threadTitle"),
-                             "course": cl.get("courseTitleEn"), "sessionNumber": s.get("classSessionNumber")} for cl, s, _, t in rows])
     last = None
     for name, (cl, s, info, t) in zip(names, rows):
         key = (cl["classId"], s["id"])
@@ -319,6 +347,14 @@ def cmd_thread(api, args):
     t = api.forum_thread(ref["classId"], ref["threadId"])
     comments = api.forum_comments(ref["classId"], ref["threadId"])
     replies = api._map(lambda x: api.forum_replies(ref["classId"], x["id"]) if (x.get("totalReply") or 0) > 0 else [], comments)
+    items = []
+    for x, rs in zip(comments, replies):
+        items.append(("Comment", x, None))
+        items += [("Reply", r, x) for r in rs]
+    names = refs.save("c", [{"classId": ref["classId"], "sessionId": ref["sessionId"], "threadId": ref["threadId"], "commentId": x["id"],
+                             "authorId": x.get("authorId") or x.get("userId"), "editable": bool(x.get("editable")),
+                             "type": kind, "text": (x.get("commentText") or "")[:200],
+                             "parentCommentId": (p or {}).get("id")} for kind, x, p in items])
     if args.json:
         return {"thread": t, "comments": [{**x, "replies": r} for x, r in zip(comments, replies)]}
     print(c("1", t.get("threadTitle", "")))
@@ -329,19 +365,15 @@ def cmd_thread(api, args):
         print(c("33", "attachment: ") + a)
     if t.get("isMasked") and not comments:
         print(c("2", "\nStudent posts are hidden until you post in this thread."))
-    items = []
-    for x, rs in zip(comments, replies):
-        items.append(("Comment", x, None))
-        items += [("Reply", r, x) for r in rs]
-    names = refs.save("c", [{"classId": ref["classId"], "sessionId": ref["sessionId"], "threadId": ref["threadId"], "commentId": x["id"],
-                             "authorId": x.get("authorId") or x.get("userId"), "editable": bool(x.get("editable")),
-                             "type": kind, "text": x.get("commentText", "")[:200],
-                             "parentCommentId": (p or {}).get("id")} for kind, x, p in items])
     print(c("1", f"\n{len(comments)} comments"))
     for name, (kind, x, p) in zip(names, items):
         indent = "      " if kind == "Reply" else "  "
         mine = c("32", " (you)") if (x.get("authorId") or x.get("userId")) == api.s.user_id else ""
-        print(f"{indent}{c('1;36', f'[{name}]')} {c('1', _author(x))}{mine}  {c('2', when(x.get('postDate') or x.get('postDateUtc')))}")
+        posted = x.get("postDate")
+        if not posted and x.get("postDateUtc"):
+            u = x["postDateUtc"]
+            posted = u if u.endswith("Z") or "+" in u[10:] else u + "Z"
+        print(f"{indent}{c('1;36', f'[{name}]')} {c('1', _author(x))}{mine}  {c('2', when(posted))}")
         body = strip_html(x.get("commentText", ""))
         print(indent + "  " + body.replace("\n", "\n" + indent + "  "))
 
@@ -370,14 +402,19 @@ def cmd_comment(api, args):
     if file:
         lines.append(f"attach {file.name} ({file.stat().st_size / 1e6:.1f} MB)")
     lines.append(c("33", "lecturers and classmates can see this"))
+    is_json = bool(getattr(args, "json", False))
     if not confirm(args, lines):
+        if is_json:
+            return {"action": args.cmd, "dryRun": bool(args.dry_run), "executed": False, "ref": args.ref}
         return
     if args.cmd == "edit":
-        api.forum_update(class_id=ref["classId"], session_id=ref["sessionId"], comment_id=ref["commentId"], text_html=text_to_html(text))
+        res = api.forum_update(class_id=ref["classId"], session_id=ref["sessionId"], comment_id=ref["commentId"], text_html=text_to_html(text))
     else:
         parent = ref["threadId"] if args.cmd == "comment" else (ref.get("parentCommentId") or ref["commentId"])
-        api.forum_post(class_id=ref["classId"], session_id=ref["sessionId"], parent_id=parent, text_html=text_to_html(text),
-                       comment_type="Comment" if args.cmd == "comment" else "Reply", file=file)
+        res = api.forum_post(class_id=ref["classId"], session_id=ref["sessionId"], parent_id=parent, text_html=text_to_html(text),
+                             comment_type="Comment" if args.cmd == "comment" else "Reply", file=file)
+    if is_json:
+        return {"action": args.cmd, "executed": True, "ref": args.ref, "response": res}
     print(c("1;32", "Done.") + " Check with `bm thread`.")
 
 
@@ -395,8 +432,9 @@ def add_parsers(sub, parents=()):
     for name, help_ in (("submit", "answer and SUBMIT an assessment"), ("draft", "save an answer without submitting")):
         p = sub.add_parser(name, parents=parents, help=help_)
         p.add_argument("ref")
-        p.add_argument("--text", help="answer text (URLs become links)")
-        p.add_argument("--text-file", help="read the answer text from a file (or - for stdin)")
+        tg = p.add_mutually_exclusive_group()
+        tg.add_argument("--text", help="answer text (URLs become links)")
+        tg.add_argument("--text-file", help="read the answer text from a file (or - for stdin)")
         p.add_argument("--file", action="append", help="file to upload; repeat for more files")
         p.add_argument("--question", help="question number when there is more than one")
         write_flags(p)
@@ -414,8 +452,9 @@ def add_parsers(sub, parents=()):
     for name, help_ in (("comment", "post a comment in a thread (ref t1)"), ("reply", "reply to a comment (ref c1)"), ("edit", "edit your own comment (ref c1)")):
         p = sub.add_parser(name, parents=parents, help=help_)
         p.add_argument("ref")
-        p.add_argument("--text")
-        p.add_argument("--text-file", help="read text from a file (or - for stdin)")
+        tg = p.add_mutually_exclusive_group()
+        tg.add_argument("--text")
+        tg.add_argument("--text-file", help="read text from a file (or - for stdin)")
         if name != "edit":
             p.add_argument("--file", help="attach one file")
         write_flags(p)

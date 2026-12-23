@@ -1,8 +1,9 @@
 import json
 import os
+import tempfile
 from pathlib import Path
 
-CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "bm" / "refs.json"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "bm" / "refs.json"
 
 
 def _load() -> dict:
@@ -21,7 +22,15 @@ def save(prefix: str, items: list[dict]) -> list[str]:
         data[name] = item
         names.append(name)
     CACHE.parent.mkdir(parents=True, exist_ok=True)
-    CACHE.write_text(json.dumps(data))
+    fd, tmp_name = tempfile.mkstemp(dir=CACHE.parent, prefix=".refs.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f)
+        tmp.replace(CACHE)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return names
 
 
