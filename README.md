@@ -1,143 +1,164 @@
 <div align="center">
 
-# `bm` — BinusMaya CLI
+# `bm`
 
-**Your whole BinusMaya, from the terminal.**
-Schedule, tasks, grades, exams, attendance, materials, forums and assessments, without opening a browser.
+**BinusMaya from your terminal.**
 
-<a href="#install">Install</a> · <a href="#quick-start">Quick start</a> · <a href="#commands">Commands</a> · <a href="#use-it-with-an-ai-agent">AI agent</a> · <a href="#how-it-works">How it works</a>
+Fast, scriptable access to your schedule, tasks, grades, exams, attendance, materials, assessments, and forums — without opening a browser.
 
-![Python](https://img.shields.io/badge/python-3.11%2B-blue)
-![Auth](https://img.shields.io/badge/login-Microsoft%20SSO-00A4EF)
-![Safe](https://img.shields.io/badge/reads-safe%20%26%20read--only-brightgreen)
-![Writes](https://img.shields.io/badge/writes-preview%20%2B%20confirm-orange)
+[Installation](#installation) · [Quick start](#quick-start) · [Commands](#commands) · [Write safety](#write-commands) · [AI agents](#ai-agent-integration) · [Development](#development)
+
+<p>
+  <img src="https://img.shields.io/badge/version-0.1.0-111827?style=flat-square" alt="Version 0.1.0">
+  <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+">
+  <img src="https://img.shields.io/badge/auth-Microsoft%20SSO-00A4EF?style=flat-square" alt="Microsoft SSO">
+  <img src="https://img.shields.io/badge/writes-preview%20%2B%20confirm-D97706?style=flat-square" alt="Preview and confirm writes">
+</p>
 
 </div>
 
 ---
 
-## Why
+## Overview
 
-BinusMaya is slow to click through when all you want is "what's my next class" or "what's due this week". `bm` answers those in one line, reads everything straight from the same APIs the website uses, and never changes anything unless you explicitly ask it to.
+Clicking through BinusMaya for routine checks — your next class, upcoming deadlines, or lecture slides — takes too long. `bm` turns each check into a single terminal command backed by the same web APIs the LMS uses.
 
-- **Fast.** One command per answer. Parallel fetches under the hood.
-- **Safe by default.** Every read-only. The handful of write commands show a preview and ask before they touch anything.
-- **Scriptable.** `--json` on any command gives the raw data for pipes, `jq`, or an AI agent.
-- **Portable login.** Microsoft SSO device code works in any browser, OS or terminal, or import an existing Zen/Firefox session.
+- **Fast.** Parallel requests under the hood, one command per answer.
+- **Safe by default.** Read commands never modify your account, mark materials as opened, or mark announcements as read. Write commands preview every change and require confirmation.
+- **Scriptable.** Pass `--json` to any command for raw, machine-readable output suitable for pipes, `jq`, or AI agents.
+- **Portable auth.** Sign in via Microsoft SSO device code from any browser or OS, or import an existing browser session.
 
 ---
 
-## Install
+## Installation
+
+Requires **Python 3.11+**. Runtime dependencies (`httpx`, `pycryptodome`, `cramjam`) are installed automatically.
+
+Using [`uv`](https://docs.astral.sh/uv/) (recommended):
 
 ```bash
-uv tool install -e ~/tools/binusmaya-cli
+uv tool install git+https://github.com/Xavrir/binusmaya-cli.git
 ```
 
-Needs Python 3.11+. Dependencies (`httpx`, `pycryptodome`, `cramjam`) are installed for you.
+Using [`pipx`](https://pipx.pypa.io/):
+
+```bash
+pipx install git+https://github.com/Xavrir/binusmaya-cli.git
+```
+
+From a local clone:
+
+```bash
+git clone https://github.com/Xavrir/binusmaya-cli.git
+cd binusmaya-cli
+uv tool install -e .
+```
 
 ---
 
 ## Quick start
 
 ```bash
-bm login              # sign in with your BINUS Microsoft account (device code)
-bm                    # today's classes
-bm next               # the class happening now, or the next one
-bm tasks              # everything due, soonest first
-bm grades             # score breakdown per course
+bm login              # sign in with your BINUS Microsoft account
+bm                    # show today's classes
+bm next               # show the ongoing or next class
+bm tasks              # list open to-do items, soonest due first
+bm grades             # show score breakdown per course
 ```
-
-That's the whole loop. Everything below is the same idea for the rest of BinusMaya.
 
 ---
 
 ## Commands
 
-### Sign in
+### Authentication
 
-| Command | What it does |
-|---|---|
-| `bm login` | Sign in with BINUS Microsoft SSO (device code, any browser) |
-| `bm login --status` | Show the current user and how long the tokens last |
-| `bm login --from-browser [zen\|firefox\|librewolf\|floorp]` | Import an existing browser session |
+| Command | Description |
+| --- | --- |
+| `bm login` | Sign in with BINUS Microsoft SSO (device code flow) |
+| `bm login --status` | Show the signed-in account and remaining token lifetime |
+| `bm login --from-browser [zen\|firefox\|librewolf\|floorp]` | Import an active `lms.binus.ac.id` browser session |
 | `bm login --paste` | Import a `persist:lms` value pasted from browser DevTools |
-| `bm logout` | Clear the cached session and refs |
+| `bm logout` | Delete the cached local session and refs |
 
 ### Schedule
 
-| Command | What it does |
-|---|---|
+| Command | Description |
+| --- | --- |
 | `bm` | Today's classes |
-| `bm tomorrow` · `bm day fri` · `bm day 2026-12-01` | A specific day |
-| `bm week [start] [--days N]` | A week, or any span of days |
-| `bm month [YYYY-MM]` | A whole month |
-| `bm next` | The ongoing or next class |
+| `bm tomorrow` | Tomorrow's classes |
+| `bm day <YYYY-MM-DD\|mon..sun\|tomorrow>` | Classes for a specific day |
+| `bm week [start] [--days N]` | Next 7 days, or a custom range |
+| `bm month [YYYY-MM]` | Full month schedule |
+| `bm next` | Ongoing or next upcoming class |
 
 ### Coursework
 
-| Command | What it does |
-|---|---|
+| Command | Description |
+| --- | --- |
 | `bm tasks` | Open to-do items, soonest due first |
 | `bm tasks --overdue` | Past-due items |
-| `bm tasks --type assessment\|forum\|document\|link [--course NAME] [--attendance] [--all]` | Filter the to-do list |
-| `bm courses [--period 2610]` | Your classes for a period |
-| `bm grades [--period 2520]` | Score breakdown per course, with weighted progress |
-| `bm exams [--upcoming]` | Mid and final exam date, time, room, seat, attendance |
-| `bm attendance [--course NAME [--component LEC\|LAB]]` | Absences vs limit; `--course` lists each session |
+| `bm tasks --type assessment\|forum\|document\|link [--course NAME] [--attendance] [--all]` | Filter to-do items |
+| `bm courses [--period 2610]` | Classes for the current or given period |
+| `bm grades [--period 2520]` | Score breakdown per course with weighted progress |
+| `bm exams [--upcoming]` | Mid and final exam dates, times, rooms, seats, and attendance |
+| `bm attendance [--course NAME [--component LEC\|LAB]]` | Absences against limits (`--course` lists each session) |
+| `bm periods` | List academic periods |
 
 ### Materials
 
-| Command | What it does |
-|---|---|
-| `bm materials NAME [--session N \| --list] [--component LEC\|LAB]` | Files, links and forum of a session |
-| `bm materials NAME --session 3,5-7\|all --download [--out DIR]` | Save the files to `~/Downloads/bm/<course>/S<NN> <topic>/` |
+| Command | Description |
+| --- | --- |
+| `bm materials NAME [--session N \| --list] [--component LEC\|LAB]` | List session files, links, and forum info |
+| `bm materials NAME --session 3,5-7\|all --download [--out DIR]` | Download session files to `~/Downloads/bm/<course>/S<NN> <topic>/` |
 
-`--session` takes a single number, a list or range like `3,5-7`, or `all`. Downloads fetch a fresh signed link per file and write a `links.txt` for any web links. Re-running skips files you already have, and nothing is marked as "opened".
+`--session` accepts a single number, a list or range such as `3,5-7`, or `all`. Downloads fetch a fresh signed URL for each file, write web links to `links.txt`, avoid overwriting colliding filenames, verify expected file sizes, and skip files already on disk. Nothing is marked as opened.
 
-### Forums and announcements
+### Assessments, forums, and updates
 
-| Command | What it does |
-|---|---|
+| Command | Description |
+| --- | --- |
 | `bm notifications [-n 20] [--unread] [--other]` | LMS notifications, newest first |
-| `bm announcements [ID]` | List, or read one (does not mark it read) |
-| `bm assessments [--course NAME]` | Open assessments, refs `a1`, `a2`... |
-| `bm assessment a1` | Instructions, your answer, attempts and feedback |
-| `bm forum COURSE [--session N]` | Threads of the active forum session, refs `t1`, `t2`... |
-| `bm thread t1` | A thread's text and comments, refs `c1`, `c2`... |
-| `bm periods` | List academic periods |
+| `bm announcements [ID]` | List announcements, or read one without marking it read |
+| `bm assessments [--course NAME]` | List open assessments (creates refs `a1`, `a2`, ...) |
+| `bm assessment <ref>` | Show instructions, current answer, attempts, and feedback |
+| `bm forum COURSE [--session N]` | List threads for the active forum session (creates refs `t1`, `t2`, ...) |
+| `bm thread <ref>` | Read a thread, comments, and replies (creates refs `c1`, `c2`, ...) |
 
-### Everywhere
+### Global flags
 
-| Flag | What it does |
-|---|---|
-| `bm <cmd> --json` | Raw API data (works before or after the subcommand) |
-| `bm <cmd> --no-color` | No ANSI colors (also respects `NO_COLOR`) |
-| `bm --version` | Print the version |
+| Flag | Description |
+| --- | --- |
+| `--json` | Emit raw JSON (works before or after the subcommand) |
+| `--no-color` | Disable ANSI colors (also respects `NO_COLOR`) |
+| `-V`, `--version` | Print the installed version |
 
 ---
 
 ## Write commands
 
-These are the only commands that change anything. Each one prints exactly what it will do and asks `Proceed? [y/N]`. Use `--dry-run` to send nothing, or `-y` to skip the question (required when stdin is not a terminal).
+Only six commands change remote data. Each prints a preview of the planned action and prompts `Proceed? [y/N]` before sending anything. Pass `--dry-run` to preview without sending, or `-y` / `--yes` to skip the prompt (required in non-interactive shells). `--text` and `--text-file` are mutually exclusive.
 
 ```bash
 bm submit a1 --file report.pdf [--file more.zip] [--text "..." | --text-file answer.md]
 bm draft a1 --text "..."              # save without submitting (--text-file - reads stdin)
 bm unattach a1 report                 # remove an uploaded file from the current answer
-bm comment t1 --text "..." [--file x] # comment in a thread
+bm comment t1 --text "..." [--file x] # post a comment in a thread
 bm reply c3 --text "..."              # reply to a comment
 bm edit c3 --text "..."               # edit your own comment
 ```
 
-`submit` refuses what it should not touch: objective quizzes, group work, timed assessments and exams (starting one starts the timer), assessments not open yet, closed deadlines without late submission, and no attempts left. A new attempt on an assessment you already submitted replaces the earlier one for scoring.
+`bm submit` refuses actions that should not run unattended: objective quizzes, group work, timed assessments and exams (opening one starts the timer), assessments not yet open, closed deadlines without late submission, and attempts with none remaining. On multi-question assessments, submitting warns if other questions have no saved answer yet because submission finalizes the whole assessment.
 
-> **Refs** (`a1`, `t1`, `c1`) live in `~/.cache/bm/refs.json` and change every time you list again. Always check the course and title in the preview before you confirm.
+> **Note on refs:** Short refs (`a1`, `t1`, `c1`) are stored in `~/.cache/bm/refs.json` and refreshed whenever you run a listing command (including with `--json`). Always verify the course and title in the confirmation preview before proceeding.
 
 ---
 
-## Use it with an AI agent
+## AI agent integration
 
-`bm` is built to be driven by an AI coding agent or assistant. Everything speaks `--json`, reads are safe to run freely, and writes stop for confirmation. Paste the prompt below into your agent (Claude Code, Codex, Cursor, a custom tool-calling loop, anything with shell access) so it knows the rules:
+Because every command supports `--json`, reads have no side effects, and writes are gated behind previews and confirmation, `bm` works cleanly with coding agents and tool-calling assistants.
+
+<details>
+<summary><b>Copyable agent instructions</b></summary>
 
 ```text
 You can use the `bm` CLI to read my BinusMaya (BINUS university LMS): schedule,
@@ -171,44 +192,44 @@ Example tasks you can do for me:
 - "Am I close to the absence limit anywhere?" -> `bm attendance --json`.
 ```
 
-Because reads are side-effect free and writes are gated, an agent can explore freely without risk, and you stay in control of anything that changes your records.
+</details>
 
 ---
 
-## How it works
+## Authentication and security
 
-- **`bm login`** uses the Microsoft Entra ID OAuth 2.0 device code flow (`https://microsoft.com/devicelogin`), exchanges the Azure AD token at `identity/AccessAndRefreshToken/AzureAD`, fetches your role via `profile/UserProfile`, and caches the session in `~/.config/bm/session.json` (mode `600`).
-- **`bm login --from-browser`** reads `persist:lms` from Zen/Firefox/LibreWolf/Floorp local storage for `lms.binus.ac.id` (snappy-compressed, encrypted by redux-persist with the passphrase from the public LMS bundle). **`bm login --paste`** accepts the same `persist:lms` value pasted from any browser's DevTools.
-- **`bm logout`** deletes `~/.config/bm/session.json` and `~/.cache/bm/refs.json`.
-- The access token lasts about 24 h and the refresh token 7 days. The CLI refreshes automatically through `identity/AccessAndRefreshToken/Refresh` when needed. If both expire, run `bm login`.
+- **Device code login (`bm login`)** uses Microsoft Entra ID OAuth 2.0 device authorization, exchanges the token for a BinusMaya session, resolves your active role, and writes credentials atomically to `~/.config/bm/session.json` with restrictive permissions (`0600`).
+- **Browser import (`--from-browser` / `--paste`)** reads the existing `persist:lms` storage entry for `lms.binus.ac.id` from Zen, Firefox, LibreWolf, or Floorp (or from stdin/paste for any other browser).
+- **Token lifetime:** Access tokens last roughly 24 hours and refresh tokens last 7 days. `bm` refreshes expired access tokens automatically. Run `bm login` again once both expire.
+- **Logout (`bm logout`)** deletes your local session file and cached refs. It does not sign you out of Microsoft or BinusMaya in your browser.
+- **No password handling:** `bm` never prompts for or stores your password.
 
-<details>
-<summary><b>Endpoints used</b></summary>
+---
 
-| Command | Endpoint |
-|---|---|
-| day | `POST func-bm7-schedule-prod/api/Schedule/Date-v1/Y-M-D` body `{"roleActivity": []}` |
-| week, month | `POST .../Schedule/Month-v1/Y-M-1` |
-| tasks | `GET apim-bm7-prod-web/func-bm7-course-prod/Widget/ToDo?type=upcoming\|outdated` |
-| next | `GET .../ClassSession/OngoingUpcoming/StudentAndLecturer2` |
-| periods | `GET .../AcademicPeriod/Student` |
-| courses | `GET .../Course/Period/{p}/ClassComponentList/Student`, then `.../Component/{comp}/LastUpdatedDate/Student` (class ids), then `.../ClassSession/Class/{id}/Student` |
-| grades | `POST .../Gradebook/GetGrade` body `{academicPeriod, crseId, binusianId}` (the path the LMS uses for RS1) |
-| exams | `POST apim-bm7-assessment-prod/func-bm7-assessment-prod/ExamPass/GetExamScheduleScoring` body `{binusianID: [..], academicPeriod, academicCareer, classNumber, examType: MID\|FIN}` |
-| attendance | `POST .../Attendance/Student/Class/FlexibleSsrComponents` body `{acadPeriod, ssrComponents}`; per session `GET .../SessionAttendance/Class/{id}/Student` |
-| materials | sessions from `GET .../ClassSession/Class/{id}/Student`, then `GET .../ClassSession/Session/{sessionId}/Resource/Student?isWeb=true`, then `GET .../ClassSession/{sessionId}/Session/Resource/{id}` per file for a fresh signed link (does not mark it opened) |
-| notifications | `POST apim-bm7-prod-web/func-bm7-notification-prod/Notification/Get/version/V20220222` body `{continuationToken, senderAppId: "id.ac.binus.maya", isOther}`; `GET .../Notification/UnreadCounter/id.ac.binus.maya` |
-| announcements | `GET .../Announcements/PageSize/{n}/PageNumber/1`; detail `GET .../Announcements/NoRead/{id}` |
-| assessments | `GET assessment/Assessment/ClassId/{class}/ClassSessionContent/{csc}/Opening/Platform/Web` (detail); `GET .../ClassId/{class}/Assessment/{id}/Question/Answer/Review/{versionId}` (questions and your answer); `GET .../Feedback/Personalized/{personalizedId}` (attempts) |
-| submit | `POST .../Assessment/{id}/Personalized/{pid}/StartAttempt/V20241023` `{}`, `POST .../Class/{class}/Assessment/{id}/StartAnswer` `{versionId, questionId}`, `POST .../Assessment/InitAnswerUpload` (gives a SAS URL), PUT 4 MiB blocks `&comp=block&blockid=` then `&comp=blocklist`, `POST .../Assessment/FinishAnswerUpload/V20221024` `status: publish`, `POST .../Answer/Save/Individual` `isDraft: true`, `POST .../Assessment/{id}/Answer/Submit` |
-| forum | `POST forum/Thread/Class/{class}/Session/{session}/Paging/1` `{TotalDataPerPage}`; `GET forum/Forum/{class}/Thread/{thread}`; `POST forum/Comment` `{forumId: class, parentId: thread, continuousToken}`; `POST forum/Reply` `{forumId, parentId: comment}` |
-| comment, reply, edit | `POST forum/Comment/Post` multipart `json={parentId, quoteId, quoteText, commentType: Comment\|Reply, commentText}` + optional `file`; `POST forum/Comment/Update` `{id, commentText}` |
+## Development
 
-Notes:
-- Codes inferred from live data: session `isAttend` 1 = present, 2 = absent, 0 = not yet held; resource `progressStatus` 2 = done, 1 = opened, 0 = not opened. Material and attachment URLs are signed blob links and can expire.
-- Masked threads hide other students' posts until you post. The forum service sometimes throttles (Cosmos 429 inside a 400); `bm` retries up to 3 times.
-- `binusianId` is the person code (`BN...`) from the stored session. In exam rows, `examShift` is the end time.
-- Every call needs the role headers `rOId`, `academicCareer`, `institution`, `roleName`, `roleId`.
-- The ToDo `outdated` list means the class session has passed, not the deadline, so open assessments and forums can appear there. `bm tasks` merges both lists and splits them by due time.
+```bash
+git clone https://github.com/Xavrir/binusmaya-cli.git
+cd binusmaya-cli
+uv tool install -e .
+python -m unittest discover -v
+```
 
-</details>
+### Project layout
+
+```text
+bm/
+  cli.py      # CLI parser, schedule/course/materials/notifications commands
+  learn.py    # Assessments, forums, and confirmed write commands
+  api.py      # HTTP client, retries, uploads, and downloads
+  session.py  # Microsoft SSO device code login, browser import, token refresh
+  refs.py     # Short ref cache (a1, t1, c1)
+tests/
+  test_bm.py  # Unit and regression tests
+```
+
+---
+
+## Disclaimer
+
+`bm` is an unofficial command-line client created for personal productivity. It is not affiliated with, endorsed by, or supported by BINUS University. Use it responsibly and keep your local session file private.
